@@ -19,11 +19,12 @@ package annotations
 
 import (
 	"log/slog"
-	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 
+	"golang.org/x/net/http/httpguts"
 	networkingv1 "k8s.io/api/networking/v1"
 )
 
@@ -81,22 +82,17 @@ type Spec struct {
 	// stick to a specific pod until EndpointSlices lands.
 	StickyCookie string
 
-	// AllowCIDRs / DenyCIDRs are per-listener CIDR lists mapped to
-	// nvelox's ip_allowlist / ip_denylist. Nil/empty = no filter.
-	// Each value parses out of a comma-separated annotation; bad
-	// CIDRs are dropped with a log so a typo doesn't block the
-	// rest of the Ingress from rendering.
+	// AllowCIDRs / DenyCIDRs are CIDR lists (bare IPv4/IPv6 addresses
+	// are normalized to /32 and /128). Nil/empty = no filter unless
+	// AllowCIDRsFailClosed is true.
 	//
-	// CAVEAT: per-listener scope (same as rate-limit). Per-HTTPS-host
-	// is naturally isolated. For the shared HTTP listener: deny lists
-	// UNION across contributing Ingresses (safe — additive denies).
-	// Allow lists also UNION, but since "no allowlist = allow all"
-	// AND "allowlist set = deny everything else", any allow-cidrs
-	// annotation on one Ingress affects neighbours on the shared
-	// listener. Prefer deny-cidrs for shared HTTP, or move the
-	// strictly-allowlisted route to HTTPS for true isolation.
-	AllowCIDRs []string
-	DenyCIDRs  []string
+	// AllowCIDRsFailClosed is set to true whenever nvelox.io/allow-cidrs
+	// is non-empty and any entry is invalid or zero valid entries remain.
+	// The translator emits a fail-closed 403 deny ACL for that Ingress's
+	// routes rather than silently failing open to "allow all".
+	AllowCIDRs           []string
+	AllowCIDRsFailClosed bool
+	DenyCIDRs            []string
 
 	// StripPrefix, when non-empty, makes every route this Ingress
 	// emits a regex match that strips this prefix before forwarding
@@ -146,19 +142,30 @@ func ParseAnnotations(id string, a map[string]string) Spec {
 	s.RateLimitPerMinute = parsePositiveInt(id, KeyRateLimitPerMinute, a)
 
 	if v, ok := a[KeyStickyCookie]; ok {
-		// Trim only; we don't strictly validate the cookie name
-		// against RFC 6265 — nvelox + the browser do that, and
-		// failing the reconcile because the user typed an invalid
-		// name would be worse than letting it bubble up as a
-		// runtime error.
-		trimmed := strings.TrimSpace(v)
-		if trimmed != "" {
-			s.StickyCookie = trimmed
+		if strings.ContainsAny(v, "\r\n\x00") {
+			logBadValue(id, KeyStickyCookie, v, errInvalidCookieName)
+		} else {
+			trimmed := strings.Trim(v, " \t")
+			if trimmed != "" {
+				if httpguts.ValidHeaderFieldName(trimmed) {
+					s.StickyCookie = trimmed
+				} else {
+					logBadValue(id, KeyStickyCookie, v, errInvalidCookieName)
+				}
+			}
 		}
 	}
 
-	s.AllowCIDRs = parseCIDRList(id, KeyAllowCIDRs, a)
-	s.DenyCIDRs = parseCIDRList(id, KeyDenyCIDRs, a)
+	allowCIDRs, allowInvalid, allowPresent := parseCIDRList(id, KeyAllowCIDRs, a)
+	if allowPresent && (allowInvalid || len(allowCIDRs) == 0) {
+		if !allowInvalid {
+			logBadValue(id, KeyAllowCIDRs, a[KeyAllowCIDRs], errAllowCIDRsEmpty)
+		}
+		s.AllowCIDRsFailClosed = true
+	} else {
+		s.AllowCIDRs = allowCIDRs
+	}
+	s.DenyCIDRs, _, _ = parseCIDRList(id, KeyDenyCIDRs, a)
 
 	if v, ok := a[KeyStripPrefix]; ok {
 		// Must start with "/" — Ingress paths always do, and a
@@ -173,26 +180,54 @@ func ParseAnnotations(id string, a map[string]string) Spec {
 		}
 	}
 
-	s.RequestHeaders = parseHeaderList(id, KeyRequestHeaders, a)
-	s.ResponseHeaders = parseHeaderList(id, KeyResponseHeaders, a)
+	s.RequestHeaders = parseHeaderList(id, KeyRequestHeaders, a, true)
+	s.ResponseHeaders = parseHeaderList(id, KeyResponseHeaders, a, false)
 
 	return s
 }
 
-var errStripPrefixNotAbs = parseErr("strip-prefix must start with /")
+var (
+	errStripPrefixNotAbs = parseErr("strip-prefix must start with /")
+	errInvalidCookieName = parseErr("invalid cookie name")
+	errAllowCIDRsEmpty   = parseErr("allow-cidrs has no valid entries; failing closed")
+	errHeaderBadName     = parseErr("invalid HTTP header name")
+	errHeaderBadValue    = parseErr("invalid HTTP header value")
+	errHeaderBlocked     = parseErr("reserved HTTP request header is not allowed")
+	errCIDRInvalid       = parseErr("invalid IP address or CIDR")
+)
+
+// isBlockedRequestHeader reports whether a request header name is reserved
+// and must not be injected by tenant/Ingress annotations.
+func isBlockedRequestHeader(name string) bool {
+	lower := strings.ToLower(name)
+	if strings.HasPrefix(lower, "x-ngris-") {
+		return true
+	}
+	switch lower {
+	case "host", "content-length", "transfer-encoding", "connection", "te", "upgrade":
+		return true
+	}
+	return false
+}
 
 // parseHeaderList reads a multi-line "Name: Value" annotation into a
-// map. Empty lines + lines without ':' are dropped + logged.
+// map. Empty lines, lines without ':', lines with CR/NUL or invalid
+// RFC 7230 header names/values, and (when blockReserved is true)
+// reserved hop-by-hop / identity headers are dropped + logged.
 // Returns nil if every line was invalid or the annotation is absent
 // (nil = no headers block emitted by the translator).
-func parseHeaderList(ingressID, key string, ann map[string]string) map[string]string {
+func parseHeaderList(ingressID, key string, ann map[string]string, blockReserved bool) map[string]string {
 	v, ok := ann[key]
 	if !ok {
 		return nil
 	}
 	out := map[string]string{}
-	for _, line := range strings.Split(v, "\n") {
-		line = strings.TrimSpace(line)
+	for _, rawLine := range strings.Split(v, "\n") {
+		if strings.ContainsAny(rawLine, "\r\x00") {
+			logBadValue(ingressID, key, rawLine, errHeaderBadValue)
+			continue
+		}
+		line := strings.Trim(rawLine, " \t")
 		if line == "" {
 			continue
 		}
@@ -201,10 +236,18 @@ func parseHeaderList(ingressID, key string, ann map[string]string) map[string]st
 			logBadValue(ingressID, key, line, errHeaderBadLine)
 			continue
 		}
-		name := strings.TrimSpace(line[:idx])
-		val := strings.TrimSpace(line[idx+1:])
-		if name == "" {
-			logBadValue(ingressID, key, line, errHeaderBadLine)
+		name := strings.Trim(line[:idx], " \t")
+		val := strings.Trim(line[idx+1:], " \t")
+		if name == "" || strings.ContainsAny(name, "\r\n\x00") || !httpguts.ValidHeaderFieldName(name) {
+			logBadValue(ingressID, key, line, errHeaderBadName)
+			continue
+		}
+		if strings.ContainsAny(val, "\r\n\x00") || !httpguts.ValidHeaderFieldValue(val) {
+			logBadValue(ingressID, key, line, errHeaderBadValue)
+			continue
+		}
+		if blockReserved && isBlockedRequestHeader(name) {
+			logBadValue(ingressID, key, line, errHeaderBlocked)
 			continue
 		}
 		out[name] = val
@@ -250,7 +293,12 @@ func Merge(defaults, override Spec) Spec {
 	if out.StripPrefix == "" {
 		out.StripPrefix = defaults.StripPrefix
 	}
-	out.AllowCIDRs = mergeCIDRs(defaults.AllowCIDRs, override.AllowCIDRs)
+	if defaults.AllowCIDRsFailClosed || override.AllowCIDRsFailClosed {
+		out.AllowCIDRsFailClosed = true
+		out.AllowCIDRs = nil
+	} else {
+		out.AllowCIDRs = mergeCIDRs(defaults.AllowCIDRs, override.AllowCIDRs)
+	}
 	out.DenyCIDRs = mergeCIDRs(defaults.DenyCIDRs, override.DenyCIDRs)
 	out.RequestHeaders = mergeHeaders(defaults.RequestHeaders, override.RequestHeaders)
 	out.ResponseHeaders = mergeHeaders(defaults.ResponseHeaders, override.ResponseHeaders)
@@ -293,32 +341,44 @@ func mergeHeaders(defaults, override map[string]string) map[string]string {
 	return out
 }
 
-// parseCIDRList reads a comma-separated CIDR annotation and returns
-// the validated CIDRs. Bad entries are dropped + logged so a typo in
-// one CIDR doesn't poison the rest of the list (and doesn't poison
-// the whole Ingress's reconcile). Returns nil when the annotation is
-// absent OR every entry was invalid — nil = "no filter applied".
-func parseCIDRList(ingressID, key string, ann map[string]string) []string {
+// parseCIDRList reads a comma-separated CIDR/IP annotation and returns
+// the validated, normalized CIDRs (bare IPv4 -> /32, bare IPv6 -> /128),
+// whether any non-empty entry failed validation, and whether the annotation
+// was present with a non-empty value.
+func parseCIDRList(ingressID, key string, ann map[string]string) (cidrs []string, hasInvalid bool, presentNonEmpty bool) {
 	v, ok := ann[key]
 	if !ok {
-		return nil
+		return nil, false, false
 	}
+	if strings.TrimSpace(v) == "" {
+		return nil, false, false
+	}
+	presentNonEmpty = true
 	var out []string
 	for _, raw := range strings.Split(v, ",") {
 		entry := strings.TrimSpace(raw)
 		if entry == "" {
 			continue
 		}
-		if _, _, err := net.ParseCIDR(entry); err != nil {
-			logBadValue(ingressID, key, entry, err)
+		if p, err := netip.ParsePrefix(entry); err == nil {
+			out = append(out, p.Masked().String())
 			continue
 		}
-		out = append(out, entry)
+		if addr, err := netip.ParseAddr(entry); err == nil && addr.Zone() == "" {
+			if addr.Is4() {
+				out = append(out, netip.PrefixFrom(addr, 32).String())
+			} else {
+				out = append(out, netip.PrefixFrom(addr, 128).String())
+			}
+			continue
+		}
+		hasInvalid = true
+		logBadValue(ingressID, key, entry, errCIDRInvalid)
 	}
 	if len(out) == 0 {
-		return nil
+		return nil, hasInvalid, presentNonEmpty
 	}
-	return out
+	return out, hasInvalid, presentNonEmpty
 }
 
 // parsePositiveInt reads an annotation, returns 0 when absent /

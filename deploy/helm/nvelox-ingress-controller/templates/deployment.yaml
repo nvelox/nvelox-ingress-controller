@@ -29,7 +29,11 @@ metadata:
   labels:
     {{- include "nvelox-ingress-controller.labels" . | nindent 4 }}
 spec:
-  {{- if not .Values.autoscaling.enabled }}
+  {{- if and .Values.autoscaling .Values.autoscaling.enabled }}
+  {{- $live := lookup "apps/v1" "Deployment" .Release.Namespace (include "nvelox-ingress-controller.fullname" .) }}
+  {{- $liveReplicas := int (dig "spec" "replicas" 0 $live) }}
+  replicas: {{ max $liveReplicas (int (required "autoscaling.minReplicas is required" .Values.autoscaling.minReplicas)) }}
+  {{- else }}
   replicas: {{ .Values.replicas }}
   {{- end }}
   selector:
@@ -47,7 +51,9 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ include "nvelox-ingress-controller.serviceAccountName" . }}
+      automountServiceAccountToken: false
       shareProcessNamespace: true
+      terminationGracePeriodSeconds: 25
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       {{- with .Values.nodeSelector }}
@@ -101,6 +107,11 @@ spec:
             - --leader-elect=true
             - --leader-elect-id={{ include "nvelox-ingress-controller.fullname" . }}
             {{- end }}
+          {{- if .Values.controller.goMemLimit }}
+          env:
+            - name: GOMEMLIMIT
+              value: {{ .Values.controller.goMemLimit | quote }}
+          {{- end }}
           ports:
             - { name: ctrl-metrics, containerPort: 8082 }
             - { name: ctrl-probe,   containerPort: 8083 }
@@ -123,15 +134,30 @@ spec:
             - { name: confd, mountPath: /etc/nvelox/conf.d }
             - { name: tls,   mountPath: /etc/nvelox/tls }
             - { name: run,   mountPath: /var/run/nvelox }
+            - { name: kube-api-access, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true }
         - name: nvelox
           image: {{ include "nvelox-ingress-controller.nveloxImage" . }}
           imagePullPolicy: {{ .Values.nvelox.image.pullPolicy }}
           args:
             - --config=/etc/nvelox/nvelox.yaml
+          {{- if .Values.nvelox.goMemLimit }}
+          env:
+            - name: GOMEMLIMIT
+              value: {{ .Values.nvelox.goMemLimit | quote }}
+          {{- end }}
           ports:
             - { name: http,    containerPort: {{ .Values.nvelox.httpPort }} }
             - { name: https,   containerPort: {{ .Values.nvelox.httpsPort }} }
             - { name: metrics, containerPort: 9090 }
+          readinessProbe:
+            tcpSocket:
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "5"]
           resources:
             {{- toYaml .Values.nvelox.resources | nindent 12 }}
           securityContext:
@@ -143,13 +169,31 @@ spec:
               drop: ["ALL"]
           volumeMounts:
             - { name: base, mountPath: /etc/nvelox/nvelox.yaml, subPath: nvelox.yaml, readOnly: true }
-            - { name: confd, mountPath: /etc/nvelox/conf.d }
+            - { name: confd, mountPath: /etc/nvelox/conf.d, readOnly: true }
             - { name: tls,   mountPath: /etc/nvelox/tls, readOnly: true }
             - { name: run,   mountPath: /var/run/nvelox }
             {{- if .Values.defaultBackend.enabled }}
             - { name: default-www, mountPath: {{ .Values.defaultBackend.root }}, readOnly: true }
             {{- end }}
       volumes:
+        - name: kube-api-access
+          projected:
+            defaultMode: 420
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 3600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+              - downwardAPI:
+                  items:
+                    - path: namespace
+                      fieldRef:
+                        apiVersion: v1
+                        fieldPath: metadata.namespace
         - name: base
           configMap:
             name: {{ include "nvelox-ingress-controller.fullname" . }}-config

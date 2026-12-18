@@ -23,11 +23,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -167,13 +169,36 @@ func main() {
 		slog.Warn("initial seed failed; first Ingress event will write the config", "err", err)
 	}
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), manager.Options{
+	mgrOpts := manager.Options{
 		Scheme:                 scheme,
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         leaderElect,
 		LeaderElectionID:       leaderElectionID,
-	})
+		Client: client.Options{
+			Cache: &client.CacheOptions{
+				// Never spin up a cluster-wide ConfigMap list/watch informer:
+				// loadClassDefaults reads at most one named IngressClass
+				// parameters ConfigMap via a direct GET (matching our
+				// resourceNames-scoped Role and avoiding cluster-wide
+				// ConfigMap cache bloat).
+				DisableFor: []client.Object{&corev1.ConfigMap{}},
+			},
+		},
+	}
+	if watchTLSSecrets {
+		// Restrict the Secret informer cache to kubernetes.io/tls so
+		// non-TLS Secrets (Helm releases, opaque app configs, tokens)
+		// are neither cached in memory nor watched.
+		mgrOpts.Cache = cache.Options{
+			ByObject: map[client.Object]cache.ByObject{
+				&corev1.Secret{}: {
+					Field: fields.OneTermEqualSelector("type", string(corev1.SecretTypeTLS)),
+				},
+			},
+		}
+	}
+	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), mgrOpts)
 	if err != nil {
 		slog.Error("manager start failed", "err", err)
 		os.Exit(1)
@@ -233,7 +258,11 @@ func main() {
 		// intentionally withheld, so the informer can't sync and the manager exits. Only add it
 		// when TLS-at-this-ingress is explicitly enabled (--watch-tls-secrets); otherwise the
 		// edge terminates TLS and no Secret access is needed.
-		bld = bld.Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(secretToRequest))
+		bld = bld.Watches(
+			&corev1.Secret{},
+			handler.EnqueueRequestsFromMapFunc(secretToRequest),
+			builder.WithPredicates(ingress.TLSSecretEventFilter()),
+		)
 	}
 	// NeedLeaderElection=false: the reconciler runs on every replica (see IsLeader).
 	bld = bld.WithOptions(controller.Options{NeedLeaderElection: ptrTo(false)})

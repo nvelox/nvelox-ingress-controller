@@ -13,13 +13,17 @@
 package ingress
 
 import (
+	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +35,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	"github.com/nvelox/nvelox-ingress-controller/internal/annotations"
@@ -107,13 +112,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	// Materialize TLS secrets first so the rendered YAML never
-	// references a file that isn't on disk yet. A failure here is
-	// recoverable — we log and continue with whatever we managed
-	// to write, and the reload picks up partial TLS until the next
-	// Secret event re-fires reconcile.
+	// references a file that isn't on disk yet. Only Secrets that
+	// pass tls.X509KeyPair validation and write cleanly are added to
+	// validTLSSecrets; missing or malformed Secrets are skipped by
+	// translator.Render so one broken Secret never breaks reloads
+	// cluster-wide.
+	validTLSSecrets := map[types.NamespacedName]bool{}
 	if r.TLSCertDir != "" {
-		if err := r.syncTLSSecrets(ctx, ours); err != nil {
-			logger.Warn("tls sync partial failure", "err", err)
+		var tlsErr error
+		validTLSSecrets, tlsErr = r.syncTLSSecrets(ctx, ours)
+		if tlsErr != nil {
+			logger.Warn("tls sync partial failure", "err", tlsErr)
 		}
 	}
 
@@ -159,6 +168,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		EndpointAddresses:   endpointAddrs,
 		AnnotationOverrides: overrides,
 		TrustedProxies:      r.TrustedProxies,
+		EnableTLSListeners:  r.WatchTLSSecrets,
+		ValidTLSSecrets:     validTLSSecrets,
 	})
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("translate: %w", err)
@@ -273,8 +284,9 @@ func (r *Reconciler) buildEndpointAddressMap(ctx context.Context, ours []network
 	// Collect the (ns/svc/port) tuples we care about so we don't
 	// scan EndpointSlices for unrelated Services.
 	type want struct {
-		ns, svc string
-		port    int32
+		ns, svc  string
+		port     int32
+		portName string
 	}
 	wanted := map[string]want{}
 	for _, ing := range ours {
@@ -287,11 +299,12 @@ func (r *Reconciler) buildEndpointAddressMap(ctx context.Context, ours []network
 					continue
 				}
 				port := int32(0)
+				portName := p.Backend.Service.Port.Name
 				if p.Backend.Service.Port.Number > 0 {
 					port = p.Backend.Service.Port.Number
-				} else if p.Backend.Service.Port.Name != "" {
+				} else if portName != "" {
 					if n, ok := servicePorts[fmt.Sprintf("%s/%s/%s",
-						ing.Namespace, p.Backend.Service.Name, p.Backend.Service.Port.Name)]; ok {
+						ing.Namespace, p.Backend.Service.Name, portName)]; ok {
 						port = n
 					}
 				}
@@ -299,9 +312,41 @@ func (r *Reconciler) buildEndpointAddressMap(ctx context.Context, ours []network
 					continue
 				}
 				key := fmt.Sprintf("%s/%s/%d", ing.Namespace, p.Backend.Service.Name, port)
-				wanted[key] = want{ns: ing.Namespace, svc: p.Backend.Service.Name, port: port}
+				if _, exists := wanted[key]; !exists {
+					wanted[key] = want{
+						ns:       ing.Namespace,
+						svc:      p.Backend.Service.Name,
+						port:     port,
+						portName: portName,
+					}
+				}
 			}
 		}
+	}
+
+	// Cache Service lookups per ns/svc so multi-port Services only
+	// Get once per reconcile.
+	type svcLookup struct {
+		svc   corev1.Service
+		found bool
+	}
+	svcCache := map[string]svcLookup{}
+	getService := func(ns, name string) (corev1.Service, bool, error) {
+		k := ns + "/" + name
+		if cached, ok := svcCache[k]; ok {
+			return cached.svc, cached.found, nil
+		}
+		var svc corev1.Service
+		err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &svc)
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				svcCache[k] = svcLookup{found: false}
+				return corev1.Service{}, false, nil
+			}
+			return corev1.Service{}, false, err
+		}
+		svcCache[k] = svcLookup{svc: svc, found: true}
+		return svc, true, nil
 	}
 
 	// List EndpointSlices namespace-scoped per Service we care about.
@@ -309,6 +354,34 @@ func (r *Reconciler) buildEndpointAddressMap(ctx context.Context, ours []network
 	// label so a label-selector list is the cheap path.
 	var firstErr error
 	for _, w := range wanted {
+		svc, svcFound, svcErr := getService(w.ns, w.svc)
+		if svcErr != nil && firstErr == nil {
+			firstErr = fmt.Errorf("get service %s/%s: %w", w.ns, w.svc, svcErr)
+		}
+		var (
+			matchByPortName bool
+			svcPortName     string
+		)
+		if svcFound {
+			matched := false
+			for _, sp := range svc.Spec.Ports {
+				if sp.Protocol != "" && sp.Protocol != corev1.ProtocolTCP {
+					continue
+				}
+				if (w.portName != "" && sp.Name == w.portName) || sp.Port == w.port {
+					svcPortName = sp.Name
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				// Service exists but doesn't expose the requested TCP port;
+				// don't accidentally match an unrelated EndpointSlice port.
+				continue
+			}
+			matchByPortName = true
+		}
+
 		var sliceList discoveryv1.EndpointSliceList
 		if err := r.List(ctx, &sliceList,
 			client.InNamespace(w.ns),
@@ -320,14 +393,30 @@ func (r *Reconciler) buildEndpointAddressMap(ctx context.Context, ours []network
 			continue
 		}
 		key := fmt.Sprintf("%s/%s/%d", w.ns, w.svc, w.port)
-		seen := map[string]struct{}{}
 		for _, sl := range sliceList.Items {
-			// Find the port number on this slice that matches what
-			// the Ingress wants. EndpointSlices can list multiple
-			// ports per slice; match by .port.
+			// Resolve the pod targetPort from EndpointSlice.Ports[].
+			// When the Service was found, match by ServicePort.Name so
+			// port != targetPort (e.g. Service :80 -> Pod :8080) maps
+			// accurately; fall back to numeric port match only if the
+			// Service object wasn't found.
 			targetPort := int32(0)
 			for _, sp := range sl.Ports {
-				if sp.Port != nil && *sp.Port == w.port {
+				if sp.Port == nil || *sp.Port <= 0 {
+					continue
+				}
+				if sp.Protocol != nil && *sp.Protocol != corev1.ProtocolTCP {
+					continue
+				}
+				if matchByPortName {
+					epName := ""
+					if sp.Name != nil {
+						epName = *sp.Name
+					}
+					if epName == svcPortName {
+						targetPort = *sp.Port
+						break
+					}
+				} else if *sp.Port == w.port {
 					targetPort = *sp.Port
 					break
 				}
@@ -335,26 +424,28 @@ func (r *Reconciler) buildEndpointAddressMap(ctx context.Context, ours []network
 			if targetPort == 0 {
 				continue
 			}
+			portStr := strconv.Itoa(int(targetPort))
 			for _, ep := range sl.Endpoints {
-				// Skip not-ready endpoints — pods in CrashLoop /
-				// terminating / failing readinessProbe shouldn't
-				// receive traffic. Matches kube-proxy default.
+				// Skip not-ready and terminating endpoints so draining
+				// pods stop receiving new traffic.
 				if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+					continue
+				}
+				if ep.Conditions.Terminating != nil && *ep.Conditions.Terminating {
 					continue
 				}
 				for _, addr := range ep.Addresses {
 					if addr == "" {
 						continue
 					}
-					a := fmt.Sprintf("%s:%d", addr, targetPort)
-					if _, dup := seen[a]; dup {
-						continue
-					}
-					seen[a] = struct{}{}
-					out[key] = append(out[key], a)
+					out[key] = append(out[key], net.JoinHostPort(addr, portStr))
 				}
 			}
 		}
+	}
+	for k, addrs := range out {
+		slices.Sort(addrs)
+		out[k] = slices.Compact(addrs)
 	}
 	return out, firstErr
 }
@@ -482,6 +573,26 @@ func IngressEventFilter() predicate.Predicate {
 	)
 }
 
+func isTLSSecret(obj client.Object) bool {
+	sec, ok := obj.(*corev1.Secret)
+	return ok && sec.Type == corev1.SecretTypeTLS
+}
+
+// TLSSecretEventFilter is the predicate for the secondary Secret watch. It
+// ignores Secrets whose type is not kubernetes.io/tls (Helm release secrets,
+// service account tokens, opaque app configs) so unrelated Secret churn never
+// triggers a full-cluster reconcile.
+func TLSSecretEventFilter() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return isTLSSecret(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return isTLSSecret(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return isTLSSecret(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return isTLSSecret(e.ObjectOld) || isTLSSecret(e.ObjectNew)
+		},
+	}
+}
+
 // owns returns true when this Ingress belongs to us. Two ways to claim
 // it: an explicit ingressClassName matching our class, OR an
 // IngressClass resource elsewhere marked as default + matching our
@@ -497,9 +608,13 @@ func (r *Reconciler) owns(ing *networkingv1.Ingress) bool {
 	return *ing.Spec.IngressClassName == r.IngressClass
 }
 
-// syncTLSSecrets reads every Secret referenced by `ours` and writes
-// `<ns>-<name>.crt` + `.key` under TLSCertDir. Secret format is the
-// standard kubernetes.io/tls shape: data["tls.crt"], data["tls.key"].
+// syncTLSSecrets reads every Secret referenced by `ours`, validates its
+// X.509 cert/key pair with tls.X509KeyPair, and writes
+// `<TLSFileBase(ns, name)>.crt` + `.key` under TLSCertDir.
+//
+// Returns the set of Secrets that passed validation and are present on disk
+// so translator.Render can safely skip HTTPS listeners for missing or invalid
+// Secrets.
 //
 // After writing the keep-set, prunes any *.crt / *.key under
 // TLSCertDir that's NOT in the keep-set — leftover material from
@@ -507,7 +622,8 @@ func (r *Reconciler) owns(ing *networkingv1.Ingress) bool {
 // Order matters: prune AFTER the new files are written, so a TLS
 // rotation that replaces a Secret with a new one (different name)
 // never has a window where neither file exists.
-func (r *Reconciler) syncTLSSecrets(ctx context.Context, ours []networkingv1.Ingress) error {
+func (r *Reconciler) syncTLSSecrets(ctx context.Context, ours []networkingv1.Ingress) (map[types.NamespacedName]bool, error) {
+	valid := map[types.NamespacedName]bool{}
 	if !r.WatchTLSSecrets {
 		// TLS-from-Secrets is disabled (default): the controller holds no Secret RBAC. Reading a
 		// Secret here would fail (no informer / RBAC-denied). If an Ingress still declares tls[],
@@ -520,16 +636,16 @@ func (r *Reconciler) syncTLSSecrets(ctx context.Context, ours []networkingv1.Ing
 				break
 			}
 		}
-		return nil
+		return valid, nil
 	}
 	if err := os.MkdirAll(r.TLSCertDir, 0o750); err != nil {
-		return fmt.Errorf("mkdir %s: %w", r.TLSCertDir, err)
+		return valid, fmt.Errorf("mkdir %s: %w", r.TLSCertDir, err)
 	}
-	seen := map[string]struct{}{}
+	seen := map[types.NamespacedName]struct{}{}
 	// keep is the set of basenames we wrote / would have written
 	// (even if Secret is missing right now — we don't want to
 	// prune a stale file just because the Secret is briefly absent
-	// mid-rotation). Format: "<ns>-<name>.crt" / "<ns>-<name>.key".
+	// mid-rotation). Format: "<TLSFileBase(ns, name)>.crt/.key".
 	keep := map[string]struct{}{}
 	var firstErr error
 	for _, ing := range ours {
@@ -537,22 +653,23 @@ func (r *Reconciler) syncTLSSecrets(ctx context.Context, ours []networkingv1.Ing
 			if t.SecretName == "" {
 				continue
 			}
-			key := ing.Namespace + "/" + t.SecretName
-			if _, ok := seen[key]; ok {
+			nn := types.NamespacedName{
+				Namespace: ing.Namespace,
+				Name:      t.SecretName,
+			}
+			if _, ok := seen[nn]; ok {
 				continue
 			}
-			seen[key] = struct{}{}
+			seen[nn] = struct{}{}
+			fileBase := translator.TLSFileBase(ing.Namespace, t.SecretName)
 			// Record the desired files BEFORE attempting the Get —
 			// a missing Secret is a "wait for it" state, not a
 			// "prune the existing files" state.
-			keep[ing.Namespace+"-"+t.SecretName+".crt"] = struct{}{}
-			keep[ing.Namespace+"-"+t.SecretName+".key"] = struct{}{}
+			keep[fileBase+".crt"] = struct{}{}
+			keep[fileBase+".key"] = struct{}{}
 
 			var sec corev1.Secret
-			err := r.Get(ctx, types.NamespacedName{
-				Namespace: ing.Namespace,
-				Name:      t.SecretName,
-			}, &sec)
+			err := r.Get(ctx, nn, &sec)
 			if err != nil {
 				if apierrors.IsNotFound(err) {
 					// User referenced a Secret that doesn't exist yet
@@ -562,7 +679,23 @@ func (r *Reconciler) syncTLSSecrets(ctx context.Context, ours []networkingv1.Ing
 					continue
 				}
 				if firstErr == nil {
-					firstErr = fmt.Errorf("get secret %s: %w", key, err)
+					firstErr = fmt.Errorf("get secret %s: %w", nn.String(), err)
+				}
+				continue
+			}
+			crt := sec.Data[corev1.TLSCertKey]
+			key := sec.Data[corev1.TLSPrivateKeyKey]
+			if len(crt) == 0 || len(key) == 0 {
+				err := fmt.Errorf("secret %s missing tls.crt or tls.key", nn.String())
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			if _, err := tls.X509KeyPair(crt, key); err != nil {
+				slog.Warn("skipping invalid TLS secret", "secret", nn.String(), "err", err)
+				if firstErr == nil {
+					firstErr = fmt.Errorf("invalid TLS keypair in secret %s: %w", nn.String(), err)
 				}
 				continue
 			}
@@ -570,7 +703,9 @@ func (r *Reconciler) syncTLSSecrets(ctx context.Context, ours []networkingv1.Ing
 				if firstErr == nil {
 					firstErr = err
 				}
+				continue
 			}
+			valid[nn] = true
 		}
 	}
 
@@ -582,7 +717,7 @@ func (r *Reconciler) syncTLSSecrets(ctx context.Context, ours []networkingv1.Ing
 		firstErr = err
 	}
 
-	return firstErr
+	return valid, firstErr
 }
 
 // pruneStaleTLS deletes *.crt / *.key files under TLSCertDir that
@@ -672,17 +807,24 @@ func writeTLSFiles(dir, ns, name string, sec *corev1.Secret) error {
 		return fmt.Errorf("secret %s/%s missing tls.crt or tls.key", ns, name)
 	}
 	base := strings.TrimRight(dir, "/")
+	fileBase := translator.TLSFileBase(ns, name)
 	pairs := []struct {
 		path string
 		data []byte
 		mode os.FileMode
 	}{
-		{filepath.Join(base, ns+"-"+name+".crt"), crt, 0o644},
+		{filepath.Join(base, fileBase+".crt"), crt, 0o644},
 		// 0640 on the key — nvelox container's user reads it; not
 		// world-readable.
-		{filepath.Join(base, ns+"-"+name+".key"), key, 0o640},
+		{filepath.Join(base, fileBase+".key"), key, 0o640},
 	}
 	for _, p := range pairs {
+		// Skip write/fsync when existing file bytes already match so
+		// steady-state reconciles perform zero disk writes for unchanged
+		// Secrets.
+		if existing, err := os.ReadFile(p.path); err == nil && bytes.Equal(existing, p.data) {
+			continue
+		}
 		if err := atomicWrite(p.path, p.data, p.mode); err != nil {
 			return fmt.Errorf("write %s: %w", p.path, err)
 		}
