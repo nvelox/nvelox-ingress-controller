@@ -22,7 +22,7 @@ rules:
     resources: ["ingressclasses"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
-    resources: ["services", "endpoints"]
+    resources: ["services"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["discovery.k8s.io"]
     resources: ["endpointslices"]
@@ -39,12 +39,6 @@ rules:
     resources: ["secrets"]
     verbs: ["get", "list", "watch"]
   {{- end }}
-  # IngressClass parameters are read from a ConfigMap (reconciler.go loadClassDefaults).
-  # The read degrades gracefully if denied, but grant it so IngressClass params work under
-  # RBAC instead of silently no-op'ing.
-  - apiGroups: [""]
-    resources: ["configmaps"]
-    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch"]
@@ -63,6 +57,41 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "nvelox-ingress-controller.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+{{- if .Values.controller.defaultsConfigMap }}
+---
+{{/*
+IngressClass parameters ConfigMap — scoped to a single named ConfigMap in the
+install namespace so the controller never holds cluster-wide ConfigMap read.
+*/}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "nvelox-ingress-controller.fullname" . }}-defaults-configmap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvelox-ingress-controller.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ .Values.controller.defaultsConfigMap | quote }}]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "nvelox-ingress-controller.fullname" . }}-defaults-configmap
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvelox-ingress-controller.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "nvelox-ingress-controller.fullname" . }}-defaults-configmap
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "nvelox-ingress-controller.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
 {{- if .Values.leaderElection.enabled }}
 ---
 {{/*

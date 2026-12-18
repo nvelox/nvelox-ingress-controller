@@ -21,9 +21,14 @@
 package translator
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"log/slog"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	networkingv1 "k8s.io/api/networking/v1"
@@ -104,6 +109,21 @@ type Inputs struct {
 	// Controller-global (one list for all sites) because the upstream
 	// fronts every Ingress; plumbed from the --trusted-proxies flag.
 	TrustedProxies []string
+
+	// EnableTLSListeners controls whether Ingress spec.tls[] blocks are
+	// honored. When false (wired from --watch-tls-secrets=false), spec.tls[]
+	// is ignored and all routes render on the plain HTTP listener with zero
+	// HTTPS listeners and zero HTTP→HTTPS redirects (preventing dangling
+	// cert/key file references when Secret watching is disabled).
+	EnableTLSListeners bool
+
+	// ValidTLSSecrets, when non-nil, lists the TLS Secrets whose cert/key
+	// pairs were validated and materialized on disk. Any HTTPS listener
+	// referencing a Secret absent from this map is skipped so a missing or
+	// malformed Secret never poisons nvelox reloads for the rest of the
+	// cluster. Nil disables the filter for backward compatibility in
+	// standalone unit tests.
+	ValidTLSSecrets map[types.NamespacedName]bool
 }
 
 // nveloxConfig is the minimal slice of nvelox.yaml we render. Extra
@@ -124,6 +144,7 @@ type listener struct {
 	IPRateLimit   *ipRateLimitBlock `yaml:"ip_rate_limit,omitempty" json:"ip_rate_limit,omitempty"`
 	IPAllowlist   []string          `yaml:"ip_allowlist,omitempty" json:"ip_allowlist,omitempty"`
 	IPDenylist    []string          `yaml:"ip_denylist,omitempty" json:"ip_denylist,omitempty"`
+	ACL           []aclRule         `yaml:"acl,omitempty" json:"acl,omitempty"`
 	// TrustedProxies: CIDRs whose X-Forwarded-For / X-Real-IP nvelox
 	// trusts and APPENDS to (rather than overwriting). Set when this
 	// nvelox sits BEHIND another proxy (e.g. an edge GW nvelox) so the
@@ -132,6 +153,20 @@ type listener struct {
 	// generated listener gets the same list) — see Inputs.TrustedProxies.
 	TrustedProxies []string `yaml:"trusted_proxies,omitempty" json:"trusted_proxies,omitempty"`
 	Routes         []route  `yaml:"routes,omitempty" json:"routes,omitempty"`
+}
+
+// aclRule and aclMatch model nvelox's listener-level `acl:` block
+// (evaluated first-match-wins on canonical path + real client IP).
+type aclRule struct {
+	Match  aclMatch `yaml:"match" json:"match"`
+	Action string   `yaml:"action" json:"action"`
+	Status int      `yaml:"status,omitempty" json:"status,omitempty"`
+}
+
+type aclMatch struct {
+	SourceIP   []string `yaml:"source_ip,omitempty" json:"source_ip,omitempty"`
+	PathPrefix string   `yaml:"path_prefix,omitempty" json:"path_prefix,omitempty"`
+	PathRegex  string   `yaml:"path_regex,omitempty" json:"path_regex,omitempty"`
 }
 
 // ipRateLimitBlock models nvelox's listener-level per-client-IP
@@ -243,35 +278,143 @@ func Render(in Inputs) ([]byte, error) {
 		in.TLSCertDir = "/etc/nvelox/tls"
 	}
 
-	// Sort ingresses so we walk them in a stable order regardless of
-	// the informer's iteration order on a given reconcile.
-	sort.Slice(in.Ingresses, func(i, j int) bool {
-		a, b := in.Ingresses[i], in.Ingresses[j]
+	// Clone and sort ingresses in deterministic oldest-first order
+	// (CreationTimestamp, then Namespace, then Name) so cross-namespace
+	// host ownership and listener/cookie tie-breakers are stable and never
+	// mutate the caller's slice.
+	ingresses := slices.Clone(in.Ingresses)
+	sort.Slice(ingresses, func(i, j int) bool {
+		a, b := ingresses[i], ingresses[j]
+		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+			return a.CreationTimestamp.Before(&b.CreationTimestamp)
+		}
 		if a.Namespace != b.Namespace {
 			return a.Namespace < b.Namespace
 		}
 		return a.Name < b.Name
 	})
 
+	// Helper to fetch pre-merged or directly-parsed annotations per Ingress.
+	annFor := func(ing *networkingv1.Ingress) annotations.Spec {
+		if in.AnnotationOverrides != nil {
+			if s, ok := in.AnnotationOverrides[ing.Namespace+"/"+ing.Name]; ok {
+				return s
+			}
+		}
+		return annotations.Parse(ing)
+	}
+
+	// Pass 1: enforce oldest-CreationTimestamp namespace ownership per
+	// normalized non-empty host across namespaces. An Ingress in another
+	// namespace created later cannot hijack or collide with an existing
+	// namespace's host (HTTP or HTTPS).
+	hostOwner := map[string]string{} // normalized host -> owning namespace
+	for i := range ingresses {
+		ing := &ingresses[i]
+		for _, rule := range ing.Spec.Rules {
+			host := normalizeHost(rule.Host)
+			if host == "" || rule.HTTP == nil {
+				continue
+			}
+			if _, claimed := hostOwner[host]; claimed {
+				continue
+			}
+			for _, p := range rule.HTTP.Paths {
+				if p.Backend.Service != nil && servicePort(p.Backend.Service, ing.Namespace, in.ServicePorts) > 0 {
+					hostOwner[host] = ing.Namespace
+					break
+				}
+			}
+		}
+	}
+
+	// Pass 2: determine which plain-HTTP hosts require a dedicated
+	// host-scoped HTTP listener so per-Ingress CIDR rules / fail-closed
+	// ACLs NEVER spill onto the shared k8s-http listener or other hosts.
+	isolatedHTTPHosts := map[string]bool{}
+	hostlessHasACL := false
+	for i := range ingresses {
+		ing := &ingresses[i]
+		ann := annFor(ing)
+		hasCIDRPolicy := ann.AllowCIDRsFailClosed || len(ann.AllowCIDRs) > 0 || len(ann.DenyCIDRs) > 0
+		if !hasCIDRPolicy {
+			continue
+		}
+		hostTLS := tlsMapForIngress(ing, in.EnableTLSListeners)
+		for _, rule := range ing.Spec.Rules {
+			host := normalizeHost(rule.Host)
+			if rule.HTTP == nil {
+				continue
+			}
+			if host != "" {
+				if owner, ok := hostOwner[host]; ok && ing.Namespace != owner {
+					continue
+				}
+			}
+			if _, isTLS := hostTLS[host]; isTLS {
+				continue
+			}
+			hasValidPath := false
+			for _, p := range rule.HTTP.Paths {
+				if p.Backend.Service != nil && servicePort(p.Backend.Service, ing.Namespace, in.ServicePorts) > 0 {
+					hasValidPath = true
+					break
+				}
+			}
+			if !hasValidPath {
+				continue
+			}
+			if host == "" {
+				hostlessHasACL = true
+			} else {
+				isolatedHTTPHosts[host] = true
+			}
+		}
+	}
+	// If a hostless Ingress on k8s-http carries ACL rules, promote all
+	// named plain-HTTP hosts to host-scoped HTTP listeners so the hostless
+	// ACL cannot interfere with named hosts.
+	if hostlessHasACL {
+		for i := range ingresses {
+			ing := &ingresses[i]
+			hostTLS := tlsMapForIngress(ing, in.EnableTLSListeners)
+			for _, rule := range ing.Spec.Rules {
+				host := normalizeHost(rule.Host)
+				if host == "" || rule.HTTP == nil {
+					continue
+				}
+				if owner, ok := hostOwner[host]; ok && ing.Namespace != owner {
+					continue
+				}
+				if _, isTLS := hostTLS[host]; isTLS {
+					continue
+				}
+				for _, p := range rule.HTTP.Paths {
+					if p.Backend.Service != nil && servicePort(p.Backend.Service, ing.Namespace, in.ServicePorts) > 0 {
+						isolatedHTTPHosts[host] = true
+						break
+					}
+				}
+			}
+		}
+	}
+
 	backends := map[string]backend{}
 	httpRoutes := []route{}
-	// HTTPS terminations: one listener per (host, tls-secret) tuple so
-	// each site presents its own cert. server_names keeps a single
-	// :443 bind shared across hosts via SNI.
+	var httpACL []aclRule
+	// Host-scoped HTTP listeners for plain-HTTP hosts that carry CIDR /
+	// fail-closed ACLs (isolated from shared k8s-http via server_names).
+	httpHostListeners := map[string]*listener{}
+	// HTTPS terminations: deduplicated by normalized host so each host
+	// gets at most one listener on :HTTPSPort (preventing duplicate
+	// server_names rejections in nvelox).
 	httpsListeners := map[string]*listener{}
-	// Most-restrictive (rps, burst) per listener-key. "k8s-http" for
-	// the shared HTTP listener, the httpsListeners map key for each
-	// HTTPS listener. 0 means "no limit set". applyRateLimit merges
-	// in the most-restrictive value, ignoring 0s.
 	// First-Ingress-wins per backend. Multiple Ingresses pointing at
 	// the same Service-port collapse to one backend in our render;
 	// if they disagree on sticky-cookie name, we pick the first one
 	// the iteration encounters. Stable thanks to the ingress sort.
 	stickyCookies := map[string]string{}
-	// Per-listener CIDR filters. UNION across contributing Ingresses
-	// so denies stay additive (every contributor's denies apply) and
-	// allowlists keep parity. Use a dedupe set so the same CIDR
-	// declared on multiple Ingresses appears once in the output.
+	// Per-HTTPS-listener CIDR filters.
 	allowCIDRs := map[string]map[string]struct{}{} // listener-key → set of cidr
 	denyCIDRs := map[string]map[string]struct{}{}
 	applyCIDRs := func(dst map[string]map[string]struct{}, lkey string, cidrs []string) {
@@ -307,54 +450,31 @@ func Render(in Inputs) ([]byte, error) {
 		rateLimits[lkey] = cur
 	}
 
-	for _, ing := range in.Ingresses {
-		// Map host → tls secret (if any) for this ingress. spec.tls[]
-		// entries may list multiple hosts per secret.
-		hostTLS := map[string]types.NamespacedName{}
-		for _, t := range ing.Spec.TLS {
-			if t.SecretName == "" {
-				continue
-			}
-			for _, h := range t.Hosts {
-				hostTLS[strings.ToLower(h)] = types.NamespacedName{
-					Namespace: ing.Namespace,
-					Name:      t.SecretName,
-				}
-			}
-		}
+	// Dedupe redirect-https emissions per normalized host across ALL
+	// Ingresses so multiple Ingresses sharing a TLS host emit only one
+	// HTTP→HTTPS redirect route.
+	redirectEmitted := make(map[string]bool)
 
-		// Per-Ingress annotation Spec. When the reconciler has
-		// pre-merged class defaults under the annotations (#213),
-		// it passes the result in via AnnotationOverrides. We
-		// trust that override and skip re-parsing. Otherwise fall
-		// back to parsing the Ingress directly — keeps standalone
-		// translator users (tests, render_check.go) working without
-		// having to wire a parameters layer.
-		var ann annotations.Spec
-		if in.AnnotationOverrides != nil {
-			if s, ok := in.AnnotationOverrides[ing.Namespace+"/"+ing.Name]; ok {
-				ann = s
-			} else {
-				ann = annotations.Parse(&ing)
-			}
-		} else {
-			ann = annotations.Parse(&ing)
-		}
-		// Dedupe redirect-https emissions per host — multiple paths
-		// under one host should still produce ONE redirect route
-		// (otherwise nvelox would have duplicate match rules).
-		redirectEmitted := map[string]bool{}
-
-		// rateLimitFromAnn returns the per-second-equivalent budget
-		// the annotations request, or 0 if no limit was set. When
-		// both per-second and per-minute are set, the smaller (more
-		// restrictive) wins. burst follows the same rule.
+	for i := range ingresses {
+		ing := &ingresses[i]
+		hostTLS := tlsMapForIngress(ing, in.EnableTLSListeners)
+		ann := annFor(ing)
 		annRPS, annBurst := rateLimitFromAnn(ann)
 
 		for _, rule := range ing.Spec.Rules {
-			host := strings.ToLower(strings.TrimSpace(rule.Host))
+			host := normalizeHost(rule.Host)
 			if rule.HTTP == nil {
 				continue
+			}
+			if host != "" {
+				if owner, ok := hostOwner[host]; ok && ing.Namespace != owner {
+					slog.Warn("ignoring cross-namespace Ingress rule for host owned by older namespace",
+						"host", host,
+						"ingress", ing.Namespace+"/"+ing.Name,
+						"owner_namespace", owner,
+					)
+					continue
+				}
 			}
 			for _, p := range rule.HTTP.Paths {
 				if p.Backend.Service == nil {
@@ -367,6 +487,16 @@ func Render(in Inputs) ([]byte, error) {
 				if port == 0 {
 					continue
 				}
+
+				secret, isTLS := hostTLS[host]
+				if isTLS && in.ValidTLSSecrets != nil && !in.ValidTLSSecrets[secret] {
+					// Referenced TLS Secret is missing or invalid; skip this
+					// HTTPS route rather than emitting a dangling cert/key
+					// path that would break nvelox reloads cluster-wide (and
+					// never downgrade a TLS host to plain HTTP).
+					continue
+				}
+
 				bName := backendName(ing.Namespace, p.Backend.Service.Name, port)
 				if _, seen := backends[bName]; !seen {
 					// Prefer per-pod addresses from EndpointSlices.
@@ -399,89 +529,73 @@ func Render(in Inputs) ([]byte, error) {
 					}
 				}
 
-				prefix := pathPrefixFor(p)
-				r := route{
-					Match:   matchBlock{Host: host, PathPrefix: prefix},
-					Backend: bName,
-				}
+				r := buildRoute(host, p, bName, ann)
 
-				// strip-prefix: switch to regex match + emit rewrite.
-				// Only when the annotation's prefix is actually a
-				// prefix of this path — otherwise the strip would be
-				// a no-op and the regex would also restrict matches
-				// unnecessarily.
-				if ann.StripPrefix != "" && strings.HasPrefix(prefix, ann.StripPrefix) {
-					r.Match.PathPrefix = ""
-					// Anchor on the original path; capture the rest.
-					r.Match.PathRegex = "^" + regexp.QuoteMeta(prefix) + "(.*)$"
-					rewritten := strings.TrimPrefix(prefix, ann.StripPrefix)
-					// When the strip equals the path exactly, leave
-					// the rewrite to the capture alone — nvelox treats
-					// an empty path as "/". Otherwise concat the
-					// surviving prefix with the captured suffix.
-					if rewritten == "" {
-						r.Rewrite = &rewriteBlock{Path: "$1"}
-					} else {
-						r.Rewrite = &rewriteBlock{Path: rewritten + "$1"}
-					}
-				}
-
-				// Request / response header injection.
-				if len(ann.RequestHeaders) > 0 || len(ann.ResponseHeaders) > 0 {
-					r.Headers = &headersBlock{
-						RequestAdd:  ann.RequestHeaders,
-						ResponseAdd: ann.ResponseHeaders,
-					}
-				}
-
-				if secret, ok := hostTLS[host]; ok {
-					key := host + "|" + secret.String()
-					l, exists := httpsListeners[key]
+				if isTLS {
+					l, exists := httpsListeners[host]
 					if !exists {
+						fileBase := TLSFileBase(secret.Namespace, secret.Name)
 						l = &listener{
 							Name:        listenerName("https", ing.Namespace, ing.Name, host),
 							Bind:        fmt.Sprintf(":%d", in.HTTPSPort),
 							Protocol:    "https",
 							ServerNames: []string{host},
 							TLS: &tlsBlock{
-								Cert: fmt.Sprintf("%s/%s-%s.crt",
+								Cert: fmt.Sprintf("%s/%s.crt",
 									strings.TrimRight(in.TLSCertDir, "/"),
-									secret.Namespace, secret.Name),
-								Key: fmt.Sprintf("%s/%s-%s.key",
+									fileBase),
+								Key: fmt.Sprintf("%s/%s.key",
 									strings.TrimRight(in.TLSCertDir, "/"),
-									secret.Namespace, secret.Name),
+									fileBase),
 							},
 						}
-						httpsListeners[key] = l
+						httpsListeners[host] = l
 					}
 					l.Routes = append(l.Routes, r)
-					applyRateLimit(key, annRPS, annBurst)
-					applyCIDRs(allowCIDRs, key, ann.AllowCIDRs)
-					applyCIDRs(denyCIDRs, key, ann.DenyCIDRs)
+					applyRateLimit(host, annRPS, annBurst)
+					if ann.AllowCIDRsFailClosed {
+						l.ACL = append(l.ACL, routeACLRules(r, ann)...)
+					} else {
+						applyCIDRs(allowCIDRs, host, ann.AllowCIDRs)
+						applyCIDRs(denyCIDRs, host, ann.DenyCIDRs)
+					}
 
 					// Emit a 301 HTTP→HTTPS redirect on the HTTP
 					// listener for this host. Only fires when (a) the
 					// Ingress opted in via the annotation, (b) the
-					// host actually has a TLS entry (otherwise we'd
-					// redirect to nothing), and (c) we haven't
-					// already emitted one for this host.
+					// host actually has a valid TLS entry, and (c) we
+					// haven't already emitted one for this host across
+					// any Ingress.
 					if ann.RedirectHTTPS && host != "" && !redirectEmitted[host] {
-						httpRoutes = append(httpRoutes, route{
+						redir := route{
 							Match: matchBlock{Host: host, PathPrefix: "/"},
 							Redirect: &redirectBlock{
 								URL:  "https://${host}${uri}",
 								Code: 301,
 							},
-						})
+						}
+						if isolatedHTTPHosts[host] {
+							hl := getOrCreateHTTPHostListener(httpHostListeners, ing, host, in.HTTPPort)
+							hl.Routes = append(hl.Routes, redir)
+						} else {
+							httpRoutes = append(httpRoutes, redir)
+						}
 						redirectEmitted[host] = true
 					}
+				} else if isolatedHTTPHosts[host] {
+					hl := getOrCreateHTTPHostListener(httpHostListeners, ing, host, in.HTTPPort)
+					hl.Routes = append(hl.Routes, r)
+					hl.ACL = append(hl.ACL, routeACLRules(r, ann)...)
 				} else {
 					httpRoutes = append(httpRoutes, r)
-					// No applyRateLimit here: the shared plain-HTTP listener
-					// never gets an ip_rate_limit (see the k8s-http listener
-					// below). Rate-limit annotations apply to HTTPS hosts only.
-					applyCIDRs(allowCIDRs, "k8s-http", ann.AllowCIDRs)
-					applyCIDRs(denyCIDRs, "k8s-http", ann.DenyCIDRs)
+					// Never attach per-Ingress allow-cidrs / deny-cidrs to
+					// the shared k8s-http listener's ip_allowlist/ip_denylist.
+					// Only a hostless (host=="") Ingress reaches here with
+					// CIDR annotations, and its rules attach via route-scoped
+					// ACLs while named hosts are isolated on their own sites.
+					if host == "" {
+						httpACL = append(httpACL, routeACLRules(r, ann)...)
+					}
 				}
 			}
 		}
@@ -509,24 +623,30 @@ func Render(in Inputs) ([]byte, error) {
 	}
 	if len(httpRoutes) > 0 {
 		l := listener{
-			Name:     "k8s-http",
-			Bind:     fmt.Sprintf(":%d", in.HTTPPort),
-			Protocol: "http",
-			Routes:   httpRoutes,
+			Name:           "k8s-http",
+			Bind:           fmt.Sprintf(":%d", in.HTTPPort),
+			Protocol:       "http",
+			DefaultServer:  len(httpHostListeners) > 0,
+			ACL:            httpACL,
+			TrustedProxies: in.TrustedProxies,
+			Routes:         httpRoutes,
 		}
-		// No ip_rate_limit on the shared plain-HTTP listener. It carries
-		// cluster-internal names (service-to-service calls through an internal
-		// gateway) and the HTTP→HTTPS redirects; public traffic is served on
-		// the per-host HTTPS listeners, which keep their annotation's limit.
-		// A per-IP limit here throttled internal callers: nvelox keys it on
-		// the X-Forwarded-For client, so a service fanning out calls on behalf
-		// of one visitor (a dashboard rendering a page) got 429 under that
-		// visitor's IP, and every host on the listener shared the strictest
-		// annotation. Per-client limits belong at the edge and in the apps.
-		l.IPAllowlist = sortedCIDRs(allowCIDRs["k8s-http"])
-		l.IPDenylist = sortedCIDRs(denyCIDRs["k8s-http"])
-		l.TrustedProxies = in.TrustedProxies
+		// No ip_rate_limit, ip_allowlist, or ip_denylist on the shared
+		// plain-HTTP listener: per-Ingress CIDR rules are isolated onto
+		// host-scoped HTTP listeners / route ACLs so one Ingress can never
+		// lock out or alter access for neighbours on k8s-http.
 		cfg.Listeners = append(cfg.Listeners, l)
+	}
+	// Stable order for host-scoped HTTP listeners.
+	httpHostKeys := make([]string, 0, len(httpHostListeners))
+	for k := range httpHostListeners {
+		httpHostKeys = append(httpHostKeys, k)
+	}
+	sort.Strings(httpHostKeys)
+	for _, k := range httpHostKeys {
+		l := httpHostListeners[k]
+		l.TrustedProxies = in.TrustedProxies
+		cfg.Listeners = append(cfg.Listeners, *l)
 	}
 	// Stable order for the per-host HTTPS listeners.
 	keys := make([]string, 0, len(httpsListeners))
@@ -640,50 +760,196 @@ func rateLimitFromAnn(a annotations.Spec) (rps, burst int) {
 	}
 }
 
-func servicePort(b *networkingv1.IngressServiceBackend, ns string, ports map[string]int32) int {
+func servicePort(b *networkingv1.IngressServiceBackend, ns string, ports map[string]int32) int32 {
 	if b == nil {
 		return 0
 	}
 	if b.Port.Number > 0 {
-		return int(b.Port.Number)
+		return b.Port.Number
 	}
 	if b.Port.Name != "" && ports != nil {
 		if num, ok := ports[ns+"/"+b.Name+"/"+b.Port.Name]; ok && num > 0 {
-			return int(num)
+			return num
 		}
 	}
 	return 0
 }
 
-func pathPrefixFor(p networkingv1.HTTPIngressPath) string {
-	prefix := p.Path
-	if prefix == "" {
-		prefix = "/"
-	}
-	// PathType: only Prefix and ImplementationSpecific map cleanly to
-	// nvelox's path_prefix today. Exact + regex paths need different
-	// match blocks — defer until we add them to the YAML schema mapping.
-	if p.PathType != nil && *p.PathType == networkingv1.PathTypeExact {
-		// Treat exact as prefix-with-no-extension. nvelox doesn't have
-		// a dedicated exact matcher yet; this is a known approximation
-		// we'll tighten when nvelox grows one.
-		return prefix
-	}
-	return prefix
+func normalizeHost(h string) string {
+	return strings.ToLower(strings.TrimSpace(h))
 }
 
-func backendName(ns, svc string, port int) string {
-	return fmt.Sprintf("k8s-%s-%s-%d", ns, svc, port)
+func tlsMapForIngress(ing *networkingv1.Ingress, enableTLS bool) map[string]types.NamespacedName {
+	hostTLS := map[string]types.NamespacedName{}
+	if !enableTLS {
+		return hostTLS
+	}
+	for _, t := range ing.Spec.TLS {
+		if t.SecretName == "" {
+			continue
+		}
+		for _, h := range t.Hosts {
+			host := normalizeHost(h)
+			if host == "" {
+				continue
+			}
+			hostTLS[host] = types.NamespacedName{
+				Namespace: ing.Namespace,
+				Name:      t.SecretName,
+			}
+		}
+	}
+	return hostTLS
+}
+
+func getOrCreateHTTPHostListener(m map[string]*listener, ing *networkingv1.Ingress, host string, httpPort int) *listener {
+	l, exists := m[host]
+	if !exists {
+		l = &listener{
+			Name:        listenerName("http", ing.Namespace, ing.Name, host),
+			Bind:        fmt.Sprintf(":%d", httpPort),
+			Protocol:    "http",
+			ServerNames: []string{host},
+		}
+		m[host] = l
+	}
+	return l
+}
+
+// buildRoute constructs a single nvelox route for an HTTPIngressPath,
+// handling PathTypeExact, segment-bounded strip-prefix rewrites, and
+// header injection.
+func buildRoute(host string, p networkingv1.HTTPIngressPath, bName string, ann annotations.Spec) route {
+	path := p.Path
+	if path == "" {
+		path = "/"
+	}
+	isExact := p.PathType != nil && *p.PathType == networkingv1.PathTypeExact
+
+	r := route{
+		Backend: bName,
+	}
+	if isExact {
+		r.Match = matchBlock{
+			Host:      host,
+			PathRegex: "^" + regexp.QuoteMeta(path) + "$",
+		}
+		if ann.StripPrefix != "" {
+			stripBase := strings.TrimRight(ann.StripPrefix, "/")
+			if stripBase != "" && (path == stripBase || strings.HasPrefix(path, stripBase+"/")) {
+				rewritten := strings.TrimPrefix(path, stripBase)
+				if rewritten == "" {
+					rewritten = "/"
+				}
+				r.Rewrite = &rewriteBlock{Path: rewritten}
+			}
+		}
+	} else {
+		r.Match = matchBlock{
+			Host:       host,
+			PathPrefix: path,
+		}
+		if ann.StripPrefix != "" {
+			stripBase := strings.TrimRight(ann.StripPrefix, "/")
+			matchBase := strings.TrimRight(path, "/")
+			if stripBase != "" && (matchBase == stripBase || strings.HasPrefix(matchBase, stripBase+"/")) {
+				restPrefix := strings.TrimPrefix(matchBase, stripBase)
+				r.Match.PathPrefix = ""
+				r.Match.PathRegex = "^" + regexp.QuoteMeta(matchBase) + "(?:/(.*))?$"
+				r.Rewrite = &rewriteBlock{Path: restPrefix + "/$1"}
+			}
+		}
+	}
+
+	if len(ann.RequestHeaders) > 0 || len(ann.ResponseHeaders) > 0 {
+		r.Headers = &headersBlock{
+			RequestAdd:  ann.RequestHeaders,
+			ResponseAdd: ann.ResponseHeaders,
+		}
+	}
+	return r
+}
+
+// routeACLRules builds nvelox listener ACL rules scoped to route r's path
+// matcher. Deny rules precede allow rules, and allow rules are followed by
+// an explicit 403 deny catch-all for that path. When AllowCIDRsFailClosed
+// is set, an unconditional 403 deny rule is emitted for the route's path.
+func routeACLRules(r route, ann annotations.Spec) []aclRule {
+	if !ann.AllowCIDRsFailClosed && len(ann.AllowCIDRs) == 0 && len(ann.DenyCIDRs) == 0 {
+		return nil
+	}
+	baseMatch := aclMatch{
+		PathPrefix: r.Match.PathPrefix,
+		PathRegex:  r.Match.PathRegex,
+	}
+	if ann.AllowCIDRsFailClosed {
+		return []aclRule{{
+			Match:  baseMatch,
+			Action: "deny",
+			Status: 403,
+		}}
+	}
+	var rules []aclRule
+	if len(ann.DenyCIDRs) > 0 {
+		m := baseMatch
+		m.SourceIP = dedupeSortStrings(ann.DenyCIDRs)
+		rules = append(rules, aclRule{
+			Match:  m,
+			Action: "deny",
+			Status: 403,
+		})
+	}
+	if len(ann.AllowCIDRs) > 0 {
+		m := baseMatch
+		m.SourceIP = dedupeSortStrings(ann.AllowCIDRs)
+		rules = append(rules, aclRule{
+			Match:  m,
+			Action: "allow",
+		})
+		rules = append(rules, aclRule{
+			Match:  baseMatch,
+			Action: "deny",
+			Status: 403,
+		})
+	}
+	return rules
+}
+
+func dedupeSortStrings(in []string) []string {
+	out := slices.Clone(in)
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+// canonicalID returns a 12-hex-char SHA-256 digest of length-prefixed parts
+// so distinct multi-part identifiers (e.g. ns="a-b", svc="c" vs ns="a",
+// svc="b-c") never collide after flattening.
+func canonicalID(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%d:%s|", len(p), p)
+	}
+	return hex.EncodeToString(h.Sum(nil))[:12]
+}
+
+// TLSFileBase returns the collision-free filename stem (without .crt/.key)
+// shared between translator YAML rendering and reconciler disk writes.
+func TLSFileBase(ns, secret string) string {
+	return fmt.Sprintf("%s.%s-%s", ns, secret, canonicalID(ns, secret))
+}
+
+func backendName(ns, svc string, port int32) string {
+	return fmt.Sprintf("k8s-%s.%s-%d-%s", ns, svc, port, canonicalID(ns, svc, strconv.Itoa(int(port))))
 }
 
 func listenerName(proto, ns, name, host string) string {
 	// host may be empty (default match-all). DNS-1123-ish flattening
-	// so the listener name is stable across reloads and grep-friendly
-	// in logs.
+	// with a canonical hash suffix so distinct (ns, name, host) tuples
+	// never collide across hyphenated namespaces/names.
 	flat := strings.ReplaceAll(host, ".", "-")
 	flat = strings.ReplaceAll(flat, "*", "_")
 	if flat == "" {
 		flat = "default"
 	}
-	return fmt.Sprintf("%s-%s-%s-%s", proto, ns, name, flat)
+	return fmt.Sprintf("%s-%s.%s-%s-%s", proto, ns, name, flat, canonicalID(ns, name, host))
 }

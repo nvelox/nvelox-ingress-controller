@@ -15,7 +15,7 @@ RUN CGO_ENABLED=0 GOOS=linux \
     go build -trimpath -ldflags="-s -w" \
     -o /out/nvelox-ingress-controller .
 
-FROM alpine:3.20
+FROM alpine:3.24
 RUN addgroup -S app && adduser -S -G app app
 COPY --from=builder /out/nvelox-ingress-controller /usr/local/bin/nvelox-ingress-controller
 USER app:app

@@ -1,7 +1,15 @@
 package ingress
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -12,11 +20,14 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,6 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/nvelox/nvelox-ingress-controller/internal/reloader"
+	"github.com/nvelox/nvelox-ingress-controller/internal/translator"
 )
 
 const (
@@ -326,5 +338,395 @@ func TestIngressEventFilter(t *testing.T) {
 	}
 	if !p.Delete(event.DeleteEvent{Object: base}) {
 		t.Error("delete was filtered out")
+	}
+}
+
+// --- Regression tests for SEC-IC-1, SEC-IC-3, PERF-IC-1..3, BUG-IC-1..2 ---
+
+func genSelfSignedPEM(t *testing.T, cn string) (certPEM, keyPEM []byte) {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: cn},
+		DNSNames:     []string{cn},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("CreateCertificate: %v", err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(priv)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey: %v", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM
+}
+
+func tlsIngress(ns, name, host, svc string, port int32, secret string) *networkingv1.Ingress {
+	ing := testIngress(ns, name)
+	pt := networkingv1.PathTypePrefix
+	ing.Spec.Rules = []networkingv1.IngressRule{{
+		Host: host,
+		IngressRuleValue: networkingv1.IngressRuleValue{HTTP: &networkingv1.HTTPIngressRuleValue{
+			Paths: []networkingv1.HTTPIngressPath{{
+				Path:     "/",
+				PathType: &pt,
+				Backend: networkingv1.IngressBackend{
+					Service: &networkingv1.IngressServiceBackend{
+						Name: svc,
+						Port: networkingv1.ServiceBackendPort{Number: port},
+					},
+				},
+			}},
+		}},
+	}}
+	if secret != "" {
+		ing.Spec.TLS = []networkingv1.IngressTLS{{Hosts: []string{host}, SecretName: secret}}
+	}
+	return ing
+}
+
+// SEC-IC-1 + SEC-IC-3: Hyphenated namespace/secret pairs write distinct files
+// via TLSFileBase, invalid/missing Secrets are excluded from ValidTLSSecrets
+// (so valid HTTPS hosts keep rendering), and stale TLS files are pruned.
+func TestSEC_IC_1_And_3_TLSSyncIsolationAndValidation(t *testing.T) {
+	crt1, key1 := genSelfSignedPEM(t, "one.example.test")
+	crt2, key2 := genSelfSignedPEM(t, "two.example.test")
+
+	sec1 := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "a-b", Name: "c"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{corev1.TLSCertKey: crt1, corev1.TLSPrivateKeyKey: key1},
+	}
+	sec2 := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "a", Name: "b-c"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{corev1.TLSCertKey: crt2, corev1.TLSPrivateKeyKey: key2},
+	}
+	// Mismatched cert/key pair: cert from crt1, key from key2.
+	secBad := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "prod", Name: "corrupt-tls"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{corev1.TLSCertKey: crt1, corev1.TLSPrivateKeyKey: key2},
+	}
+
+	ing1 := tlsIngress("a-b", "ing", "one.example.test", "c", 80, "c")
+	ing2 := tlsIngress("a", "ing", "two.example.test", "b-c", 80, "b-c")
+	ingBad := tlsIngress("prod", "corrupt", "bad.example.test", "web", 80, "corrupt-tls")
+	ingMissing := tlsIngress("prod", "missing", "missing.example.test", "web", 80, "does-not-exist")
+
+	w := &writeCounter{}
+	c := newTestClient(t, w, sec1, sec2, secBad, ing1, ing2, ingBad, ingMissing)
+	r := testReconciler(t, c)
+	r.PublishService = ""
+	r.WatchTLSSecrets = true
+	r.TLSCertDir = t.TempDir()
+
+	// Seed a stale cert file to verify pruneStaleTLS removes it.
+	stalePath := filepath.Join(r.TLSCertDir, "old-orphaned.crt")
+	if err := os.WriteFile(stalePath, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{}); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	// Both hyphen-colliding secrets exist independently on disk with their exact bytes.
+	got1, err := os.ReadFile(filepath.Join(r.TLSCertDir, translator.TLSFileBase("a-b", "c")+".crt"))
+	if err != nil || !bytes.Equal(got1, crt1) {
+		t.Fatalf("a-b/c cert mismatch: err=%v", err)
+	}
+	got2, err := os.ReadFile(filepath.Join(r.TLSCertDir, translator.TLSFileBase("a", "b-c")+".crt"))
+	if err != nil || !bytes.Equal(got2, crt2) {
+		t.Fatalf("a/b-c cert mismatch: err=%v", err)
+	}
+	// Corrupt secret must NOT have been written to disk.
+	if _, err := os.Stat(filepath.Join(r.TLSCertDir, translator.TLSFileBase("prod", "corrupt-tls")+".crt")); !os.IsNotExist(err) {
+		t.Errorf("corrupt TLS secret should not be written to disk")
+	}
+	// Stale file must be pruned.
+	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
+		t.Errorf("stale cert %s was not pruned", stalePath)
+	}
+
+	cfgBytes, err := os.ReadFile(r.Reload.ConfigPath)
+	if err != nil {
+		t.Fatalf("read rendered config: %v", err)
+	}
+	cfg := string(cfgBytes)
+	for _, want := range []string{
+		"one.example.test",
+		"two.example.test",
+		translator.TLSFileBase("a-b", "c") + ".crt",
+		translator.TLSFileBase("a", "b-c") + ".crt",
+	} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("missing %q in rendered config:\n%s", want, cfg)
+		}
+	}
+	for _, forbid := range []string{"bad.example.test", "missing.example.test", "corrupt-tls", "does-not-exist"} {
+		if strings.Contains(cfg, forbid) {
+			t.Errorf("invalid/missing TLS secret leaked %q into rendered config:\n%s", forbid, cfg)
+		}
+	}
+}
+
+// PERF-IC-1: writeTLSFiles skips atomicWrite/fsync when existing file bytes
+// match, doing 0 disk writes on steady-state reconciles, and rewrites when
+// rotated.
+func TestPERF_IC_1_WriteTLSFilesSkipsUnchangedWrites(t *testing.T) {
+	crt1, key1 := genSelfSignedPEM(t, "rot.example.test")
+	crt2, key2 := genSelfSignedPEM(t, "rot.example.test")
+
+	sec := &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "rot-tls"},
+		Type:       corev1.SecretTypeTLS,
+		Data:       map[string][]byte{corev1.TLSCertKey: crt1, corev1.TLSPrivateKeyKey: key1},
+	}
+	dir := t.TempDir()
+	if err := writeTLSFiles(dir, "default", "rot-tls", sec); err != nil {
+		t.Fatalf("first writeTLSFiles: %v", err)
+	}
+
+	crtPath := filepath.Join(dir, translator.TLSFileBase("default", "rot-tls")+".crt")
+	keyPath := filepath.Join(dir, translator.TLSFileBase("default", "rot-tls")+".key")
+
+	// Stamp an old mtime so any rewrite is guaranteed to change both mtime and inode.
+	past := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	for _, p := range []string{crtPath, keyPath} {
+		if err := os.Chtimes(p, past, past); err != nil {
+			t.Fatal(err)
+		}
+	}
+	crtStat1, err := os.Stat(crtPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyStat1, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Second call with identical Secret bytes must perform 0 writes.
+	if err := writeTLSFiles(dir, "default", "rot-tls", sec); err != nil {
+		t.Fatalf("second writeTLSFiles: %v", err)
+	}
+	crtStat2, err := os.Stat(crtPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyStat2, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !crtStat2.ModTime().Equal(crtStat1.ModTime()) || !os.SameFile(crtStat1, crtStat2) {
+		t.Errorf("unchanged cert file was rewritten")
+	}
+	if !keyStat2.ModTime().Equal(keyStat1.ModTime()) || !os.SameFile(keyStat1, keyStat2) {
+		t.Errorf("unchanged key file was rewritten")
+	}
+
+	// Rotated cert/key MUST be rewritten.
+	sec.Data[corev1.TLSCertKey] = crt2
+	sec.Data[corev1.TLSPrivateKeyKey] = key2
+	if err := writeTLSFiles(dir, "default", "rot-tls", sec); err != nil {
+		t.Fatalf("rotated writeTLSFiles: %v", err)
+	}
+	gotCrt, err := os.ReadFile(crtPath)
+	if err != nil || !bytes.Equal(gotCrt, crt2) {
+		t.Fatalf("rotated cert not written: err=%v", err)
+	}
+}
+
+// PERF-IC-2 + BUG-IC-2: buildEndpointAddressMap resolves ServicePort.Name ->
+// EndpointSlice.Ports[].Name (port != targetPort), skips Terminating & NotReady
+// endpoints, formats IPv6 via net.JoinHostPort, and sorts + compacts output.
+func TestPERF_IC_2_And_BUG_IC_2_EndpointAddressMapping(t *testing.T) {
+	readyTrue := true
+	readyFalse := false
+	termTrue := true
+	termFalse := false
+	tcp := corev1.ProtocolTCP
+	udp := corev1.ProtocolUDP
+	httpName := "http"
+	udpName := "metrics"
+	emptyName := ""
+	podPort := int32(8080)
+	udpPort := int32(9100)
+	singlePodPort := int32(9090)
+
+	svc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "web"},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{
+				{Name: "metrics", Protocol: udp, Port: 80, TargetPort: intstr.FromInt(9100)},
+				{Name: "http", Protocol: tcp, Port: 80, TargetPort: intstr.FromInt(8080)},
+			},
+		},
+	}
+	singleSvc := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "unnamed"},
+		Spec: corev1.ServiceSpec{
+			Ports: []corev1.ServicePort{
+				{Port: 9000, TargetPort: intstr.FromInt(9090)},
+			},
+		},
+	}
+
+	slice1 := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "app",
+			Name:      "web-slice-1",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "web"},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports: []discoveryv1.EndpointPort{
+			{Name: &udpName, Protocol: &udp, Port: &udpPort},
+			{Name: &httpName, Protocol: &tcp, Port: &podPort},
+		},
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"10.1.0.9", "10.1.0.2"}, Conditions: discoveryv1.EndpointConditions{Ready: &readyTrue, Terminating: &termFalse}},
+			{Addresses: []string{"10.1.0.50"}, Conditions: discoveryv1.EndpointConditions{Ready: &readyFalse}},
+			{Addresses: []string{"10.1.0.60"}, Conditions: discoveryv1.EndpointConditions{Ready: &readyTrue, Terminating: &termTrue}},
+			{Addresses: []string{"10.1.0.61"}, Conditions: discoveryv1.EndpointConditions{Terminating: &termTrue}},
+		},
+	}
+	slice2 := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "app",
+			Name:      "web-slice-2",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "web"},
+		},
+		AddressType: discoveryv1.AddressTypeIPv6,
+		Ports: []discoveryv1.EndpointPort{
+			{Name: &httpName, Protocol: &tcp, Port: &podPort},
+		},
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"2001:db8::2", "10.1.0.2", "2001:db8::1"}, Conditions: discoveryv1.EndpointConditions{Ready: &readyTrue}},
+		},
+	}
+	singleSlice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "app",
+			Name:      "unnamed-slice-1",
+			Labels:    map[string]string{discoveryv1.LabelServiceName: "unnamed"},
+		},
+		AddressType: discoveryv1.AddressTypeIPv4,
+		Ports: []discoveryv1.EndpointPort{
+			{Name: &emptyName, Protocol: &tcp, Port: &singlePodPort},
+		},
+		Endpoints: []discoveryv1.Endpoint{
+			{Addresses: []string{"10.2.0.5"}, Conditions: discoveryv1.EndpointConditions{Ready: &readyTrue}},
+		},
+	}
+
+	ing := tlsIngress("app", "web", "web.example.test", "web", 80, "")
+	pt := networkingv1.PathTypePrefix
+	ing.Spec.Rules[0].HTTP.Paths = append(ing.Spec.Rules[0].HTTP.Paths, networkingv1.HTTPIngressPath{
+		Path:     "/single",
+		PathType: &pt,
+		Backend: networkingv1.IngressBackend{
+			Service: &networkingv1.IngressServiceBackend{
+				Name: "unnamed",
+				Port: networkingv1.ServiceBackendPort{Number: 9000},
+			},
+		},
+	})
+
+	w := &writeCounter{}
+	c := newTestClient(t, w, svc, singleSvc, slice1, slice2, singleSlice, ing)
+	r := testReconciler(t, c)
+	r.PublishService = ""
+
+	addrs, err := r.buildEndpointAddressMap(context.Background(), []networkingv1.Ingress{*ing}, nil)
+	if err != nil {
+		t.Fatalf("buildEndpointAddressMap: %v", err)
+	}
+	wantWeb := []string{"10.1.0.2:8080", "10.1.0.9:8080", "[2001:db8::1]:8080", "[2001:db8::2]:8080"}
+	if !slices.Equal(addrs["app/web/80"], wantWeb) {
+		t.Errorf("app/web/80 = %v, want %v", addrs["app/web/80"], wantWeb)
+	}
+	wantUnnamed := []string{"10.2.0.5:9090"}
+	if !slices.Equal(addrs["app/unnamed/9000"], wantUnnamed) {
+		t.Errorf("app/unnamed/9000 = %v, want %v", addrs["app/unnamed/9000"], wantUnnamed)
+	}
+}
+
+// PERF-IC-3: TLSSecretEventFilter passes only kubernetes.io/tls Secrets.
+func TestPERF_IC_3_TLSSecretEventFilter(t *testing.T) {
+	p := TLSSecretEventFilter()
+	tlsSec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "tls"}, Type: corev1.SecretTypeTLS}
+	opaqueSec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "cfg"}, Type: corev1.SecretTypeOpaque}
+	helmSec := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "app", Name: "sh.helm.release.v1.x"}, Type: "helm.sh/release.v1"}
+
+	if !p.Create(event.CreateEvent{Object: tlsSec}) {
+		t.Error("kubernetes.io/tls Create should pass")
+	}
+	if !p.Update(event.UpdateEvent{ObjectOld: tlsSec, ObjectNew: tlsSec}) {
+		t.Error("kubernetes.io/tls Update should pass")
+	}
+	if !p.Delete(event.DeleteEvent{Object: tlsSec}) {
+		t.Error("kubernetes.io/tls Delete should pass")
+	}
+	for _, nonTLS := range []*corev1.Secret{opaqueSec, helmSec} {
+		if p.Create(event.CreateEvent{Object: nonTLS}) {
+			t.Errorf("non-TLS Create (%s) should be dropped", nonTLS.Type)
+		}
+		if p.Update(event.UpdateEvent{ObjectOld: nonTLS, ObjectNew: nonTLS}) {
+			t.Errorf("non-TLS Update (%s) should be dropped", nonTLS.Type)
+		}
+		if p.Delete(event.DeleteEvent{Object: nonTLS}) {
+			t.Errorf("non-TLS Delete (%s) should be dropped", nonTLS.Type)
+		}
+	}
+}
+
+// BUG-IC-1: When WatchTLSSecrets is false, an Ingress declaring spec.tls[] and
+// redirect-https=true still renders on plain HTTP :8080 with zero HTTPS
+// listeners or 301 redirects, and concurrent Reconcile calls remain race-free.
+func TestBUG_IC_1_WatchTLSSecretsOffEmitsPlainHTTP_RaceSafe(t *testing.T) {
+	ing := tlsIngress("app", "edge-tls", "edge.example.test", "web", 80, "edge-secret")
+	ing.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
+
+	w := &writeCounter{}
+	c := newTestClient(t, w, ing)
+	r := testReconciler(t, c)
+	r.PublishService = ""
+	r.WatchTLSSecrets = false
+	r.TLSCertDir = t.TempDir()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{}); err != nil {
+				t.Errorf("Reconcile: %v", err)
+			}
+			_ = r.Ready()
+		}()
+	}
+	wg.Wait()
+
+	cfgBytes, err := os.ReadFile(r.Reload.ConfigPath)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	cfg := string(cfgBytes)
+	if !strings.Contains(cfg, "edge.example.test") || !strings.Contains(cfg, "protocol: http") {
+		t.Errorf("expected plain HTTP route for edge.example.test:\n%s", cfg)
+	}
+	if strings.Contains(cfg, "protocol: https") || strings.Contains(cfg, "redirect:") {
+		t.Errorf("WatchTLSSecrets=false must emit zero HTTPS listeners or redirects:\n%s", cfg)
 	}
 }

@@ -98,6 +98,11 @@ controller:
   # ClusterRole cluster-wide Secret get/list/watch. Off (default): no Secret
   # access at all and tls[] blocks are ignored (TLS terminated upstream).
   watchTLSSecrets: false
+  # Optional ConfigMap name in the install namespace holding IngressClass
+  # parameter defaults. When set, grants a namespace-scoped Role with
+  # resourceNames=[defaultsConfigMap] (get only) instead of cluster-wide
+  # ConfigMap access.
+  defaultsConfigMap: ""
   resources:
     requests:
       cpu: 50m
@@ -110,7 +115,7 @@ controller:
 nvelox:
   image:
     repository: ghcr.io/nvelox/nvelox
-    tag: v1.0.2
+    tag: v2.0.0-rc.6
     pullPolicy: IfNotPresent
   # In-pod listener ports. The fronting Service maps :80 → httpPort
   # and :443 → httpsPort so neither container needs CAP_NET_BIND_SERVICE.

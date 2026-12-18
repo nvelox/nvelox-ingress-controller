@@ -12,11 +12,14 @@
 package translator
 
 import (
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"sigs.k8s.io/yaml"
 )
@@ -130,8 +133,9 @@ func TestRender_SingleHostHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Render: %v", err)
 	}
+	bName := backendName("default", "echo", 5678)
 	want := `backends:
-- name: k8s-default-echo-5678
+- name: ` + bName + `
   servers:
   - echo.default.svc.cluster.local:5678
 listeners:
@@ -139,7 +143,7 @@ listeners:
   name: k8s-http
   protocol: http
   routes:
-  - backend: k8s-default-echo-5678
+  - backend: ` + bName + `
     match:
       host: echo.example.com
       path_prefix: /
@@ -171,7 +175,7 @@ func TestRender_DefaultBackendAppendedLast(t *testing.T) {
 	// Both routes share the SAME listener (single :8080 bind).
 	// User route must appear at index 0; catch-all at index 1.
 	s := string(got)
-	userIdx := strings.Index(s, "backend: k8s-default-echo-5678")
+	userIdx := strings.Index(s, "backend: "+backendName("default", "echo", 5678))
 	catchIdx := strings.Index(s, "/etc/nvelox/default-www")
 	if userIdx < 0 || catchIdx < 0 {
 		t.Fatalf("missing route in render:\n%s", s)
@@ -203,8 +207,8 @@ func TestRender_PathFanout(t *testing.T) {
 		t.Fatalf("Render: %v", err)
 	}
 	s := string(got)
-	apiIdx := strings.Index(s, "backend: k8s-default-api-80")
-	frontIdx := strings.Index(s, "backend: k8s-default-frontend-80")
+	apiIdx := strings.Index(s, "backend: "+backendName("default", "api", 80))
+	frontIdx := strings.Index(s, "backend: "+backendName("default", "frontend", 80))
 	if apiIdx < 0 || frontIdx < 0 {
 		t.Fatalf("missing routes:\n%s", s)
 	}
@@ -235,8 +239,8 @@ func TestRender_MultiHost(t *testing.T) {
 	for _, expect := range []string{
 		"host: blog.example.com",
 		"host: store.example.com",
-		"k8s-default-blog-80",
-		"k8s-default-store-80",
+		backendName("default", "blog", 80),
+		backendName("default", "store", 80),
 	} {
 		if !strings.Contains(s, expect) {
 			t.Errorf("missing %q in render:\n%s", expect, s)
@@ -246,9 +250,10 @@ func TestRender_MultiHost(t *testing.T) {
 
 func TestRender_HTTPSWithTLSSecret(t *testing.T) {
 	in := Inputs{
-		HTTPPort:   8080,
-		HTTPSPort:  8443,
-		TLSCertDir: "/etc/nvelox/tls",
+		HTTPPort:           8080,
+		HTTPSPort:          8443,
+		TLSCertDir:         "/etc/nvelox/tls",
+		EnableTLSListeners: true,
 		Ingresses: []networkingv1.Ingress{
 			ingress("default", "secure",
 				[]networkingv1.IngressRule{
@@ -266,13 +271,14 @@ func TestRender_HTTPSWithTLSSecret(t *testing.T) {
 	// paths the reconciler will have written. Field names MUST be
 	// `cert` / `key` (not `cert_file` / `key_file`) — nvelox rejects
 	// the unknown fields and refuses to bind the listener.
+	tlsBase := TLSFileBase("default", "echo-tls")
 	for _, expect := range []string{
 		"bind: :8443",
 		"protocol: https",
 		"server_names:",
 		"- secure.example.com",
-		"cert: /etc/nvelox/tls/default-echo-tls.crt",
-		"key: /etc/nvelox/tls/default-echo-tls.key",
+		"cert: /etc/nvelox/tls/" + tlsBase + ".crt",
+		"key: /etc/nvelox/tls/" + tlsBase + ".key",
 	} {
 		if !strings.Contains(s, expect) {
 			t.Errorf("missing %q in render:\n%s", expect, s)
@@ -354,7 +360,7 @@ func TestRender_NamedPortResolved(t *testing.T) {
 		t.Errorf("expected resolved backend addr in:\n%s", s)
 	}
 	// Backend name must use the resolved port too.
-	if !strings.Contains(s, "k8s-default-app-8080") {
+	if !strings.Contains(s, backendName("default", "app", 8080)) {
 		t.Errorf("expected backend name with resolved port in:\n%s", s)
 	}
 }
@@ -450,10 +456,11 @@ func TestRender_RedirectHTTPS_TLSHost(t *testing.T) {
 	i.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
 
 	got, err := Render(Inputs{
-		HTTPPort:   8080,
-		HTTPSPort:  8443,
-		TLSCertDir: "/etc/nvelox/tls",
-		Ingresses:  []networkingv1.Ingress{i},
+		HTTPPort:           8080,
+		HTTPSPort:          8443,
+		TLSCertDir:         "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -471,7 +478,7 @@ func TestRender_RedirectHTTPS_TLSHost(t *testing.T) {
 		t.Errorf("expected 301 status code:\n%s", s)
 	}
 	// HTTPS listener still serves the real backend.
-	if !strings.Contains(s, "backend: k8s-default-echo-5678") {
+	if !strings.Contains(s, "backend: "+backendName("default", "echo", 5678)) {
 		t.Errorf("expected real route on HTTPS listener:\n%s", s)
 	}
 }
@@ -487,9 +494,10 @@ func TestRender_RedirectHTTPS_NoTLSHost(t *testing.T) {
 	i.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
 
 	got, err := Render(Inputs{
-		HTTPPort:  8080,
-		HTTPSPort: 8443,
-		Ingresses: []networkingv1.Ingress{i},
+		HTTPPort:           8080,
+		HTTPSPort:          8443,
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -499,7 +507,7 @@ func TestRender_RedirectHTTPS_NoTLSHost(t *testing.T) {
 		t.Errorf("unexpected redirect for non-TLS host:\n%s", s)
 	}
 	// Real route still present.
-	if !strings.Contains(s, "backend: k8s-default-echo-5678") {
+	if !strings.Contains(s, "backend: "+backendName("default", "echo", 5678)) {
 		t.Errorf("expected real HTTP route to survive:\n%s", s)
 	}
 }
@@ -520,10 +528,11 @@ func TestRender_RedirectHTTPS_DedupedPerHost(t *testing.T) {
 	i.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
 
 	got, err := Render(Inputs{
-		HTTPPort:   8080,
-		HTTPSPort:  8443,
-		TLSCertDir: "/etc/nvelox/tls",
-		Ingresses:  []networkingv1.Ingress{i},
+		HTTPPort:           8080,
+		HTTPSPort:          8443,
+		TLSCertDir:         "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -548,10 +557,11 @@ func TestRender_RedirectHTTPS_AnnotationFalse_NoRedirect(t *testing.T) {
 	i.Annotations = map[string]string{"nvelox.io/redirect-https": "false"}
 
 	got, err := Render(Inputs{
-		HTTPPort:   8080,
-		HTTPSPort:  8443,
-		TLSCertDir: "/etc/nvelox/tls",
-		Ingresses:  []networkingv1.Ingress{i},
+		HTTPPort:           8080,
+		HTTPSPort:          8443,
+		TLSCertDir:         "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -571,7 +581,8 @@ func TestRender_RateLimit_PerSecondOnly(t *testing.T) {
 
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
-		Ingresses: []networkingv1.Ingress{i},
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -599,7 +610,8 @@ func TestRender_RateLimit_PerMinuteOnly(t *testing.T) {
 
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
-		Ingresses: []networkingv1.Ingress{i},
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -625,7 +637,8 @@ func TestRender_RateLimit_PerMinuteCeilDiv(t *testing.T) {
 
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
-		Ingresses: []networkingv1.Ingress{i},
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -650,7 +663,8 @@ func TestRender_RateLimit_BothSet_MoreRestrictiveWins(t *testing.T) {
 
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
-		Ingresses: []networkingv1.Ingress{i},
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -675,7 +689,8 @@ func TestRender_RateLimit_BothSet_PerSecondStricter(t *testing.T) {
 
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
-		Ingresses: []networkingv1.Ingress{i},
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -731,7 +746,8 @@ func TestRender_RateLimit_HTTPSHostLimited_HTTPListenerNot(t *testing.T) {
 
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
-		Ingresses: []networkingv1.Ingress{i},
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{i},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -895,6 +911,8 @@ func TestRender_StickyCookie_AppliesOnlyToReferencedBackend(t *testing.T) {
 }
 
 func TestRender_AllowCIDRs_HTTP(t *testing.T) {
+	// Per-Ingress allow-cidrs on HTTP must NEVER attach globally to k8s-http;
+	// it isolates onto a host-scoped HTTP listener with route ACL rules.
 	i := ingress("default", "internal-only",
 		[]networkingv1.IngressRule{
 			rule("internal.example.com", pathSpec{"/", "echo", 5678}),
@@ -910,13 +928,21 @@ func TestRender_AllowCIDRs_HTTP(t *testing.T) {
 	}
 	s := string(got)
 	for _, expect := range []string{
-		"ip_allowlist:",
+		"acl:",
+		"action: allow",
 		"- 10.0.0.0/8",
 		"- 192.168.0.0/16",
+		"action: deny",
+		"status: 403",
+		"server_names:",
+		"- internal.example.com",
 	} {
 		if !strings.Contains(s, expect) {
 			t.Errorf("missing %q in render:\n%s", expect, s)
 		}
+	}
+	if strings.Contains(s, "ip_allowlist:") {
+		t.Errorf("HTTP allow-cidrs must use host-scoped ACL, not listener ip_allowlist:\n%s", s)
 	}
 }
 
@@ -936,20 +962,25 @@ func TestRender_DenyCIDRs_HTTP(t *testing.T) {
 	}
 	s := string(got)
 	for _, expect := range []string{
-		"ip_denylist:",
+		"acl:",
+		"action: deny",
 		"- 1.2.3.0/24",
+		"status: 403",
+		"- public.example.com",
 	} {
 		if !strings.Contains(s, expect) {
 			t.Errorf("missing %q in render:\n%s", expect, s)
 		}
 	}
+	if strings.Contains(s, "ip_denylist:") {
+		t.Errorf("HTTP deny-cidrs must use host-scoped ACL, not global ip_denylist:\n%s", s)
+	}
 }
 
-func TestRender_CIDRs_UnionAcrossIngresses(t *testing.T) {
-	// Two HTTP Ingresses on the shared listener each contribute
-	// their own denies. UNION should produce both — denies are
-	// safely additive; missing any of them would be a permission
-	// regression.
+func TestRender_CIDRs_HTTPIsolatedPerHost(t *testing.T) {
+	// Two HTTP Ingresses on different hosts with different denies must get
+	// separate host-scoped HTTP listeners so neither leaks onto k8s-http or
+	// onto the other host.
 	a := ingress("default", "blocklist-a",
 		[]networkingv1.IngressRule{
 			rule("a.example.com", pathSpec{"/", "echo", 5678}),
@@ -962,43 +993,58 @@ func TestRender_CIDRs_UnionAcrossIngresses(t *testing.T) {
 		}, nil)
 	b.Annotations = map[string]string{"nvelox.io/deny-cidrs": "5.6.7.0/24"}
 
+	open := ingress("default", "open",
+		[]networkingv1.IngressRule{
+			rule("open.example.com", pathSpec{"/", "echo", 5678}),
+		}, nil)
+
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443,
-		Ingresses: []networkingv1.Ingress{a, b},
+		Ingresses: []networkingv1.Ingress{a, b, open},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
 	}
-	s := string(got)
-	for _, expect := range []string{
-		"- 1.2.3.0/24",
-		"- 5.6.7.0/24",
-	} {
-		if !strings.Contains(s, expect) {
-			t.Errorf("expected %q in union of denies:\n%s", expect, s)
+	var cfg nveloxConfig
+	if err := yaml.Unmarshal(got, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, got)
+	}
+	if len(cfg.Listeners) != 3 {
+		t.Fatalf("expected 3 HTTP listeners (k8s-http + a + b), got %d:\n%s", len(cfg.Listeners), got)
+	}
+	for _, l := range cfg.Listeners {
+		switch {
+		case l.Name == "k8s-http":
+			if !l.DefaultServer {
+				t.Errorf("k8s-http must be default_server when host-scoped HTTP listeners exist")
+			}
+			if len(l.IPAllowlist) > 0 || len(l.IPDenylist) > 0 || len(l.ACL) > 0 {
+				t.Errorf("k8s-http must not inherit per-Ingress CIDRs/ACLs: %+v", l)
+			}
+		case len(l.ServerNames) == 1 && l.ServerNames[0] == "a.example.com":
+			if len(l.ACL) != 1 || len(l.ACL[0].Match.SourceIP) != 1 || l.ACL[0].Match.SourceIP[0] != "1.2.3.0/24" {
+				t.Errorf("a.example.com unexpected ACL: %+v", l.ACL)
+			}
+		case len(l.ServerNames) == 1 && l.ServerNames[0] == "b.example.com":
+			if len(l.ACL) != 1 || len(l.ACL[0].Match.SourceIP) != 1 || l.ACL[0].Match.SourceIP[0] != "5.6.7.0/24" {
+				t.Errorf("b.example.com unexpected ACL: %+v", l.ACL)
+			}
+		default:
+			t.Errorf("unexpected listener: %+v", l)
 		}
 	}
 }
 
-func TestRender_CIDRs_DedupAcrossIngresses(t *testing.T) {
-	// Same CIDR on two Ingresses → renders ONCE. Otherwise the
-	// nvelox config would have duplicate entries, which is at best
-	// noisy and may upset the validator.
+func TestRender_CIDRs_DedupWithinIngress(t *testing.T) {
 	a := ingress("default", "dupe-a",
 		[]networkingv1.IngressRule{
 			rule("a.example.com", pathSpec{"/", "echo", 5678}),
 		}, nil)
-	a.Annotations = map[string]string{"nvelox.io/deny-cidrs": "1.2.3.0/24"}
-
-	b := ingress("default", "dupe-b",
-		[]networkingv1.IngressRule{
-			rule("b.example.com", pathSpec{"/", "echo", 5678}),
-		}, nil)
-	b.Annotations = map[string]string{"nvelox.io/deny-cidrs": "1.2.3.0/24"}
+	a.Annotations = map[string]string{"nvelox.io/deny-cidrs": "1.2.3.0/24,1.2.3.0/24"}
 
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443,
-		Ingresses: []networkingv1.Ingress{a, b},
+		Ingresses: []networkingv1.Ingress{a},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -1027,8 +1073,9 @@ func TestRender_CIDRs_HTTPSIsolation(t *testing.T) {
 
 	got, err := Render(Inputs{
 		HTTPPort: 8080, HTTPSPort: 8443,
-		TLSCertDir: "/etc/nvelox/tls",
-		Ingresses:  []networkingv1.Ingress{a, b},
+		TLSCertDir:         "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{a, b},
 	})
 	if err != nil {
 		t.Fatalf("Render: %v", err)
@@ -1073,10 +1120,10 @@ func TestRender_StripPrefix(t *testing.T) {
 		t.Fatalf("Render: %v", err)
 	}
 	s := string(got)
-	// Route swaps path_prefix for path_regex + rewrite.
+	// Route swaps path_prefix for boundary-anchored path_regex + rewrite.
 	for _, expect := range []string{
-		`path_regex: ^/api/v1(.*)$`,
-		`path: /v1$1`,
+		`path_regex: ^/api/v1(?:/(.*))?$`,
+		`path: /v1/$1`,
 	} {
 		if !strings.Contains(s, expect) {
 			t.Errorf("missing %q in render:\n%s", expect, s)
@@ -1129,8 +1176,11 @@ func TestRender_StripPrefix_FullPath(t *testing.T) {
 		t.Fatalf("Render: %v", err)
 	}
 	s := string(got)
-	if !strings.Contains(s, "path: $1") {
-		t.Errorf("expected bare $1 rewrite when path == strip-prefix:\n%s", s)
+	if !strings.Contains(s, "path_regex: ^/api(?:/(.*))?$") {
+		t.Errorf("expected boundary-anchored regex for full-path strip:\n%s", s)
+	}
+	if !strings.Contains(s, "path: /$1") {
+		t.Errorf("expected /$1 rewrite when path == strip-prefix:\n%s", s)
 	}
 }
 
@@ -1259,8 +1309,11 @@ func TestRender_BackendNameStable(t *testing.T) {
 		t.Fatalf("Render: %v", err)
 	}
 	s := string(got)
-	// Format: k8s-<ns>-<svc>-<port>
-	want := "k8s-prod-api-svc-8443"
+	// Format: k8s-<ns>.<svc>-<port>-<hash12>
+	want := backendName("prod", "api-svc", 8443)
+	if !strings.HasPrefix(want, "k8s-prod.api-svc-8443-") || len(want) != len("k8s-prod.api-svc-8443-")+12 {
+		t.Fatalf("unexpected canonical backendName format: %q", want)
+	}
 	if !strings.Contains(s, "name: "+want) {
 		t.Errorf("backend name format changed; expected %q in:\n%s", want, s)
 	}
@@ -1276,10 +1329,11 @@ func TestRender_BackendNameStable(t *testing.T) {
 // loss when this nvelox runs behind an edge GW.
 func TestRender_TrustedProxies_EmittedOnEveryListener(t *testing.T) {
 	in := Inputs{
-		HTTPPort:       8080,
-		HTTPSPort:      8443,
-		TLSCertDir:     "/etc/nvelox/tls",
-		TrustedProxies: []string{"10.0.0.0/8", "192.168.0.0/16"},
+		HTTPPort:           8080,
+		HTTPSPort:          8443,
+		TLSCertDir:         "/etc/nvelox/tls",
+		TrustedProxies:     []string{"10.0.0.0/8", "192.168.0.0/16"},
+		EnableTLSListeners: true,
 		Ingresses: []networkingv1.Ingress{
 			ingress("ns", "plain", []networkingv1.IngressRule{
 				rule("http.example.com", pathSpec{"/", "web", 80}),
@@ -1323,5 +1377,366 @@ func TestRender_TrustedProxies_OmittedWhenUnset(t *testing.T) {
 	}
 	if strings.Contains(string(got), "trusted_proxies") {
 		t.Errorf("trusted_proxies must be omitted when unset:\n%s", string(got))
+	}
+}
+
+// --- Regression tests for SEC-IC-1..3 and BUG-IC-1..4 ---
+
+// SEC-IC-1: Hyphen-flattening across namespaces must never collide for
+// backend names, TLS file paths, or listener names.
+func TestSEC_IC_1_NoCrossNamespaceHyphenCollisions(t *testing.T) {
+	if b1, b2 := backendName("a-b", "c", 80), backendName("a", "b-c", 80); b1 == b2 {
+		t.Fatalf("backendName collision: %q == %q", b1, b2)
+	}
+	if f1, f2 := TLSFileBase("a-b", "c"), TLSFileBase("a", "b-c"); f1 == f2 {
+		t.Fatalf("TLSFileBase collision: %q == %q", f1, f2)
+	}
+	if l1, l2 := listenerName("https", "a-b", "c", "x.test"), listenerName("https", "a", "b-c", "x.test"); l1 == l2 {
+		t.Fatalf("listenerName collision: %q == %q", l1, l2)
+	}
+
+	ing1 := ingress("a-b", "c", []networkingv1.IngressRule{
+		rule("one.example.com", pathSpec{"/", "c", 80}),
+	}, map[string]string{"one.example.com": "c"})
+	ing2 := ingress("a", "b-c", []networkingv1.IngressRule{
+		rule("two.example.com", pathSpec{"/", "b-c", 80}),
+	}, map[string]string{"two.example.com": "b-c"})
+
+	got, err := Render(Inputs{
+		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{ing1, ing2},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	var cfg nveloxConfig
+	if err := yaml.Unmarshal(got, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(cfg.Backends) != 2 {
+		t.Fatalf("expected 2 distinct backends, got %d:\n%s", len(cfg.Backends), got)
+	}
+	if cfg.Backends[0].Name == cfg.Backends[1].Name {
+		t.Fatalf("backends collided: %+v", cfg.Backends)
+	}
+	if len(cfg.Listeners) != 2 {
+		t.Fatalf("expected 2 distinct HTTPS listeners, got %d:\n%s", len(cfg.Listeners), got)
+	}
+	if cfg.Listeners[0].TLS.Cert == cfg.Listeners[1].TLS.Cert {
+		t.Fatalf("TLS cert paths collided: %s", cfg.Listeners[0].TLS.Cert)
+	}
+	if cfg.Listeners[0].Name == cfg.Listeners[1].Name {
+		t.Fatalf("listener names collided: %s", cfg.Listeners[0].Name)
+	}
+}
+
+// SEC-IC-2: Fail-closed allow-cidrs emits an unconditional 403 deny ACL for
+// the broken Ingress's routes and never fails open or affects neighbours.
+func TestSEC_IC_2_AllowCIDRsFailClosedAndHTTPIsolation(t *testing.T) {
+	brokenHTTP := ingress("default", "broken-http",
+		[]networkingv1.IngressRule{rule("broken.example.com", pathSpec{"/admin", "echo", 80})}, nil)
+	brokenHTTP.Annotations = map[string]string{"nvelox.io/allow-cidrs": "10.0.0.0/8,not-a-cidr"}
+
+	healthyHTTP := ingress("default", "healthy-http",
+		[]networkingv1.IngressRule{rule("healthy.example.com", pathSpec{"/", "echo", 80})}, nil)
+
+	brokenHTTPS := ingress("default", "broken-https",
+		[]networkingv1.IngressRule{rule("secure.example.com", pathSpec{"/", "echo", 80})},
+		map[string]string{"secure.example.com": "sec-tls"})
+	brokenHTTPS.Annotations = map[string]string{"nvelox.io/allow-cidrs": "garbage"}
+
+	got, err := Render(Inputs{
+		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{brokenHTTP, healthyHTTP, brokenHTTPS},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	var cfg nveloxConfig
+	if err := yaml.Unmarshal(got, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, got)
+	}
+	var sawK8sHTTP, sawBrokenHTTP, sawBrokenHTTPS bool
+	for _, l := range cfg.Listeners {
+		switch {
+		case l.Name == "k8s-http":
+			sawK8sHTTP = true
+			if len(l.IPAllowlist) > 0 || len(l.IPDenylist) > 0 || len(l.ACL) > 0 {
+				t.Errorf("k8s-http leaked ACL/CIDR from broken Ingress: %+v", l)
+			}
+			if !l.DefaultServer {
+				t.Errorf("k8s-http must be default_server when host-scoped HTTP listener exists")
+			}
+		case l.Protocol == "http" && len(l.ServerNames) == 1 && l.ServerNames[0] == "broken.example.com":
+			sawBrokenHTTP = true
+			if len(l.ACL) != 1 || l.ACL[0].Action != "deny" || l.ACL[0].Status != 403 || len(l.ACL[0].Match.SourceIP) != 0 || l.ACL[0].Match.PathPrefix != "/admin" {
+				t.Errorf("broken HTTP host expected fail-closed 403 ACL on /admin, got %+v", l.ACL)
+			}
+		case l.Protocol == "https" && len(l.ServerNames) == 1 && l.ServerNames[0] == "secure.example.com":
+			sawBrokenHTTPS = true
+			if len(l.IPAllowlist) != 0 {
+				t.Errorf("broken HTTPS host must not set ip_allowlist: %+v", l.IPAllowlist)
+			}
+			if len(l.ACL) != 1 || l.ACL[0].Action != "deny" || l.ACL[0].Status != 403 {
+				t.Errorf("broken HTTPS host expected fail-closed 403 ACL, got %+v", l.ACL)
+			}
+		}
+	}
+	if !sawK8sHTTP || !sawBrokenHTTP || !sawBrokenHTTPS {
+		t.Fatalf("missing expected listeners (k8s-http=%v broken-http=%v broken-https=%v):\n%s",
+			sawK8sHTTP, sawBrokenHTTP, sawBrokenHTTPS, got)
+	}
+}
+
+// SEC-IC-3: Missing/invalid TLS Secrets are skipped when ValidTLSSecrets is
+// populated, never downgraded to HTTP, while valid HTTPS Ingresses survive.
+func TestSEC_IC_3_ValidTLSSecretsSkipsMissingSecret(t *testing.T) {
+	good := ingress("prod", "good",
+		[]networkingv1.IngressRule{rule("good.example.com", pathSpec{"/", "svc-good", 80})},
+		map[string]string{"good.example.com": "good-tls"})
+	good.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
+
+	bad := ingress("prod", "missing",
+		[]networkingv1.IngressRule{rule("missing.example.com", pathSpec{"/", "svc-bad", 80})},
+		map[string]string{"missing.example.com": "missing-tls"})
+	bad.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
+
+	got, err := Render(Inputs{
+		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		ValidTLSSecrets: map[types.NamespacedName]bool{
+			{Namespace: "prod", Name: "good-tls"}: true,
+		},
+		Ingresses: []networkingv1.Ingress{good, bad},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	s := string(got)
+	if !strings.Contains(s, "good.example.com") {
+		t.Errorf("valid HTTPS host missing:\n%s", s)
+	}
+	if strings.Contains(s, "missing.example.com") || strings.Contains(s, "missing-tls") {
+		t.Errorf("missing TLS secret host must be skipped (not emitted on HTTPS or downgraded to HTTP):\n%s", s)
+	}
+}
+
+// SEC-IC-3: Oldest CreationTimestamp namespace owns a host across namespaces,
+// and same-namespace multiple Ingresses on the same TLS host deduplicate to a
+// single HTTPS listener (case-insensitively).
+func TestSEC_IC_3_CrossNamespaceHostOwnershipAndTLSDedupe(t *testing.T) {
+	t0 := metav1.NewTime(time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC))
+	t1 := metav1.NewTime(time.Date(2026, 1, 1, 10, 5, 0, 0, time.UTC))
+	t2 := metav1.NewTime(time.Date(2026, 1, 1, 10, 10, 0, 0, time.UTC))
+
+	// Owner is in "zzz-prod" (sorts alphabetically AFTER "aaa-attacker"),
+	// but has the older CreationTimestamp.
+	owner := ingress("zzz-prod", "app",
+		[]networkingv1.IngressRule{rule("App.Example.Com", pathSpec{"/app", "prod-svc", 80})},
+		map[string]string{"App.Example.Com": "prod-tls-1"})
+	owner.CreationTimestamp = t0
+
+	// Attacker in another namespace tries to hijack the same host with another cert.
+	attacker := ingress("aaa-attacker", "hijack",
+		[]networkingv1.IngressRule{rule("app.example.com", pathSpec{"/", "evil-svc", 80})},
+		map[string]string{"app.example.com": "evil-tls"})
+	attacker.CreationTimestamp = t1
+
+	// Second Ingress in the SAME owning namespace shares the host with another secret name.
+	sameNS := ingress("zzz-prod", "admin",
+		[]networkingv1.IngressRule{rule("app.example.com", pathSpec{"/admin", "admin-svc", 80})},
+		map[string]string{"app.example.com": "prod-tls-2"})
+	sameNS.CreationTimestamp = t2
+
+	got, err := Render(Inputs{
+		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{attacker, sameNS, owner},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	var cfg nveloxConfig
+	if err := yaml.Unmarshal(got, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, got)
+	}
+	if len(cfg.Listeners) != 1 {
+		t.Fatalf("expected exactly 1 deduplicated HTTPS listener for app.example.com, got %d:\n%s", len(cfg.Listeners), got)
+	}
+	l := cfg.Listeners[0]
+	if !strings.Contains(l.TLS.Cert, TLSFileBase("zzz-prod", "prod-tls-1")) {
+		t.Errorf("oldest owner's TLS cert should win, got %s", l.TLS.Cert)
+	}
+	if len(l.Routes) != 2 {
+		t.Fatalf("expected 2 routes from owning namespace (app + admin), got %d:\n%s", len(l.Routes), got)
+	}
+	if strings.Contains(string(got), "evil-svc") || strings.Contains(string(got), "evil-tls") {
+		t.Errorf("cross-namespace attacker route/cert leaked into config:\n%s", got)
+	}
+}
+
+// BUG-IC-1: When EnableTLSListeners is false (--watch-tls-secrets=false),
+// spec.tls[] is ignored and plain HTTP :8080 routes are emitted with zero
+// HTTPS listeners and zero 301 redirects.
+func TestBUG_IC_1_EnableTLSListenersFalseEmitsPlainHTTPOnly(t *testing.T) {
+	i := ingress("default", "edge-tls",
+		[]networkingv1.IngressRule{
+			rule("app.example.com", pathSpec{"/", "echo", 5678}),
+		},
+		map[string]string{"app.example.com": "unused-tls"})
+	i.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
+
+	got, err := Render(Inputs{
+		HTTPPort:           8080,
+		HTTPSPort:          8443,
+		TLSCertDir:         "/etc/nvelox/tls",
+		EnableTLSListeners: false,
+		Ingresses:          []networkingv1.Ingress{i},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	s := string(got)
+	if strings.Contains(s, "protocol: https") || strings.Contains(s, ":8443") || strings.Contains(s, "redirect:") {
+		t.Errorf("EnableTLSListeners=false must emit zero HTTPS listeners or redirects:\n%s", s)
+	}
+	if !strings.Contains(s, "protocol: http") || !strings.Contains(s, "host: app.example.com") {
+		t.Errorf("EnableTLSListeners=false must still serve host on plain HTTP :8080:\n%s", s)
+	}
+}
+
+// BUG-IC-3: PathTypeExact uses ^QuoteMeta(path)$ and StripPrefix uses segment-
+// bounded regex ^QuoteMeta(matchBase)(?:/(.*))?$ rewriting to restPrefix+"/$1".
+func TestBUG_IC_3_PathTypeExactAndStripPrefixBoundaries(t *testing.T) {
+	exact := networkingv1.PathTypeExact
+	prefix := networkingv1.PathTypePrefix
+	ing := networkingv1.Ingress{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:   "default",
+			Name:        "paths",
+			Annotations: map[string]string{"nvelox.io/strip-prefix": "/api"},
+		},
+		Spec: networkingv1.IngressSpec{
+			Rules: []networkingv1.IngressRule{{
+				Host: "app.example.com",
+				IngressRuleValue: networkingv1.IngressRuleValue{
+					HTTP: &networkingv1.HTTPIngressRuleValue{
+						Paths: []networkingv1.HTTPIngressPath{
+							{
+								Path:     "/v1.0/health",
+								PathType: &exact,
+								Backend: networkingv1.IngressBackend{
+									Service: &networkingv1.IngressServiceBackend{
+										Name: "health",
+										Port: networkingv1.ServiceBackendPort{Number: 80},
+									},
+								},
+							},
+							{
+								Path:     "/api",
+								PathType: &prefix,
+								Backend: networkingv1.IngressBackend{
+									Service: &networkingv1.IngressServiceBackend{
+										Name: "api",
+										Port: networkingv1.ServiceBackendPort{Number: 80},
+									},
+								},
+							},
+							{
+								Path:     "/apiv2",
+								PathType: &prefix,
+								Backend: networkingv1.IngressBackend{
+									Service: &networkingv1.IngressServiceBackend{
+										Name: "apiv2",
+										Port: networkingv1.ServiceBackendPort{Number: 80},
+									},
+								},
+							},
+						},
+					},
+				},
+			}},
+		},
+	}
+
+	got, err := Render(Inputs{
+		HTTPPort: 8080, HTTPSPort: 8443,
+		Ingresses: []networkingv1.Ingress{ing},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	var cfg nveloxConfig
+	if err := yaml.Unmarshal(got, &cfg); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, got)
+	}
+	routes := cfg.Listeners[0].Routes
+	if len(routes) != 3 {
+		t.Fatalf("expected 3 routes, got %d:\n%s", len(routes), got)
+	}
+
+	// Route 0: PathTypeExact -> ^/v1\.0/health$
+	if routes[0].Match.PathPrefix != "" || routes[0].Match.PathRegex != `^/v1\.0/health$` {
+		t.Errorf("exact route match mismatch: %+v", routes[0].Match)
+	}
+	exactRe := regexp.MustCompile(routes[0].Match.PathRegex)
+	if !exactRe.MatchString("/v1.0/health") || exactRe.MatchString("/v1X0/health") || exactRe.MatchString("/v1.0/health/extra") {
+		t.Errorf("exact regex %q matched wrong paths", routes[0].Match.PathRegex)
+	}
+
+	// Route 1: /api with strip-prefix /api -> ^/api(?:/(.*))?$ -> /$1
+	if routes[1].Match.PathRegex != `^/api(?:/(.*))?$` || routes[1].Rewrite == nil || routes[1].Rewrite.Path != "/$1" {
+		t.Errorf("strip-prefix /api mismatch: match=%+v rewrite=%+v", routes[1].Match, routes[1].Rewrite)
+	}
+	stripRe := regexp.MustCompile(routes[1].Match.PathRegex)
+	if stripRe.MatchString("/apiv2") {
+		t.Errorf("strip-prefix regex %q must not match /apiv2", routes[1].Match.PathRegex)
+	}
+	for _, tc := range []struct{ in, want string }{
+		{"/api", "/"},
+		{"/api/", "/"},
+		{"/api/users/42", "/users/42"},
+	} {
+		m := stripRe.FindStringSubmatch(tc.in)
+		if m == nil {
+			t.Fatalf("strip-prefix regex %q failed to match %q", routes[1].Match.PathRegex, tc.in)
+		}
+		gotPath := strings.ReplaceAll(routes[1].Rewrite.Path, "$1", m[1])
+		if gotPath != tc.want {
+			t.Errorf("rewrite(%q) = %q, want %q", tc.in, gotPath, tc.want)
+		}
+	}
+
+	// Route 2: /apiv2 does NOT match strip-prefix /api on a segment boundary -> untouched path_prefix
+	if routes[2].Match.PathPrefix != "/apiv2" || routes[2].Match.PathRegex != "" || routes[2].Rewrite != nil {
+		t.Errorf("/apiv2 should not be rewritten by strip-prefix /api: %+v", routes[2])
+	}
+}
+
+// BUG-IC-4: Multiple Ingresses sharing a TLS host with redirect-https=true
+// emit only ONE 301 redirect route across the whole render.
+func TestBUG_IC_4_RedirectHTTPSDedupedAcrossIngresses(t *testing.T) {
+	a := ingress("default", "ing-a",
+		[]networkingv1.IngressRule{rule("shared.example.com", pathSpec{"/api", "api", 80})},
+		map[string]string{"shared.example.com": "shared-tls"})
+	a.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
+
+	b := ingress("default", "ing-b",
+		[]networkingv1.IngressRule{rule("shared.example.com", pathSpec{"/", "web", 80})},
+		map[string]string{"shared.example.com": "shared-tls"})
+	b.Annotations = map[string]string{"nvelox.io/redirect-https": "true"}
+
+	got, err := Render(Inputs{
+		HTTPPort: 8080, HTTPSPort: 8443, TLSCertDir: "/etc/nvelox/tls",
+		EnableTLSListeners: true,
+		Ingresses:          []networkingv1.Ingress{a, b},
+	})
+	if err != nil {
+		t.Fatalf("Render: %v", err)
+	}
+	if n := strings.Count(string(got), "url: https://${host}${uri}"); n != 1 {
+		t.Errorf("expected exactly 1 redirect across 2 Ingresses sharing a TLS host, got %d:\n%s", n, got)
 	}
 }

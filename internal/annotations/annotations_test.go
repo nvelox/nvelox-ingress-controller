@@ -2,6 +2,7 @@ package annotations
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	networkingv1 "k8s.io/api/networking/v1"
@@ -149,16 +150,19 @@ func TestParse_StickyCookie_Absent(t *testing.T) {
 
 func TestParse_AllowCIDRs(t *testing.T) {
 	cases := []struct {
-		val  string
-		want []string
+		val        string
+		want       []string
+		failClosed bool
 	}{
-		{"10.0.0.0/8", []string{"10.0.0.0/8"}},
-		{"10.0.0.0/8,192.168.0.0/16", []string{"10.0.0.0/8", "192.168.0.0/16"}},
-		{"  10.0.0.0/8 , 192.168.0.0/16  ", []string{"10.0.0.0/8", "192.168.0.0/16"}},        // whitespace
-		{"10.0.0.0/8,invalid-cidr,192.168.0.0/16", []string{"10.0.0.0/8", "192.168.0.0/16"}}, // bad entry dropped
-		{",,,", nil},  // all empty
-		{"", nil},     // empty value
-		{"junk", nil}, // entire value invalid
+		{"10.0.0.0/8", []string{"10.0.0.0/8"}, false},
+		{"10.0.0.0/8,192.168.0.0/16", []string{"10.0.0.0/8", "192.168.0.0/16"}, false},
+		{"  10.0.0.0/8 , 192.168.0.0/16  ", []string{"10.0.0.0/8", "192.168.0.0/16"}, false},
+		{"10.1.2.3,2001:db8::1", []string{"10.1.2.3/32", "2001:db8::1/128"}, false}, // bare IPs normalized
+		{"10.0.0.0/8,invalid-cidr,192.168.0.0/16", nil, true},                       // any invalid -> fail-closed
+		{",,,", nil, true},  // non-empty with 0 valid -> fail-closed
+		{"", nil, false},    // empty value -> no filter
+		{"   ", nil, false}, // whitespace-only -> no filter
+		{"junk", nil, true}, // invalid -> fail-closed
 	}
 	for _, c := range cases {
 		t.Run(c.val, func(t *testing.T) {
@@ -166,15 +170,87 @@ func TestParse_AllowCIDRs(t *testing.T) {
 			if !reflect.DeepEqual(s.AllowCIDRs, c.want) {
 				t.Errorf("AllowCIDRs=%v, want %v", s.AllowCIDRs, c.want)
 			}
+			if s.AllowCIDRsFailClosed != c.failClosed {
+				t.Errorf("AllowCIDRsFailClosed=%v, want %v", s.AllowCIDRsFailClosed, c.failClosed)
+			}
 		})
 	}
 }
 
 func TestParse_DenyCIDRs(t *testing.T) {
-	s := Parse(ing(map[string]string{KeyDenyCIDRs: "172.16.0.0/12,fd00::/8"}))
-	want := []string{"172.16.0.0/12", "fd00::/8"}
+	s := Parse(ing(map[string]string{KeyDenyCIDRs: "172.16.0.0/12,fd00::/8,203.0.113.7,2001:db8::9"}))
+	want := []string{"172.16.0.0/12", "fd00::/8", "203.0.113.7/32", "2001:db8::9/128"}
 	if !reflect.DeepEqual(s.DenyCIDRs, want) {
 		t.Errorf("DenyCIDRs=%v, want %v", s.DenyCIDRs, want)
+	}
+}
+
+func TestMerge_AllowCIDRsFailClosedPropagates(t *testing.T) {
+	// Fail-closed on override must NOT fall back to defaults' AllowCIDRs.
+	got := Merge(
+		Spec{AllowCIDRs: []string{"10.0.0.0/8"}},
+		Spec{AllowCIDRsFailClosed: true},
+	)
+	if !got.AllowCIDRsFailClosed || got.AllowCIDRs != nil {
+		t.Errorf("expected fail-closed with nil AllowCIDRs, got failClosed=%v cidrs=%v",
+			got.AllowCIDRsFailClosed, got.AllowCIDRs)
+	}
+	// Fail-closed on defaults must also fail closed even if override has valid CIDRs.
+	got2 := Merge(
+		Spec{AllowCIDRsFailClosed: true},
+		Spec{AllowCIDRs: []string{"10.0.0.0/8"}},
+	)
+	if !got2.AllowCIDRsFailClosed || got2.AllowCIDRs != nil {
+		t.Errorf("expected defaults fail-closed to propagate, got failClosed=%v cidrs=%v",
+			got2.AllowCIDRsFailClosed, got2.AllowCIDRs)
+	}
+}
+
+func TestParse_StickyCookie_RejectsInvalidAndControlChars(t *testing.T) {
+	bad := []string{
+		"bad cookie",
+		"bad;Path=/",
+		"bad=val",
+		"ok\r\nSet-Cookie: evil=1",
+		"ok\nevil",
+		"ok\x00evil",
+		"bad\"quote",
+	}
+	for _, v := range bad {
+		s := Parse(ing(map[string]string{KeyStickyCookie: v}))
+		if s.StickyCookie != "" {
+			t.Errorf("StickyCookie %q should be rejected, got %q", v, s.StickyCookie)
+		}
+	}
+}
+
+func TestParse_Headers_ValidationAndReservedBlocking(t *testing.T) {
+	reqVal := strings.Join([]string{
+		"X-Allowed: ok",
+		"X-Ngris-Account: spoofed",
+		"x-ngris-user: spoofed-lower",
+		"Host: evil.example.com",
+		"Content-Length: 999",
+		"Transfer-Encoding: chunked",
+		"Connection: keep-alive",
+		"Te: trailers",
+		"Upgrade: websocket",
+		"Bad Name: val",
+		"X-CR: ok\rinjected: 1",
+		"X-NUL: ok\x00evil",
+		"X-CTL: ok\x7fevil",
+	}, "\n")
+	s := Parse(ing(map[string]string{
+		KeyRequestHeaders:  reqVal,
+		KeyResponseHeaders: "X-Resp: good\nX-CR: a\rb\nX-NUL: a\x00b\nBad Name: v",
+	}))
+	wantReq := map[string]string{"X-Allowed": "ok"}
+	if !reflect.DeepEqual(s.RequestHeaders, wantReq) {
+		t.Errorf("RequestHeaders=%v, want %v", s.RequestHeaders, wantReq)
+	}
+	wantResp := map[string]string{"X-Resp": "good"}
+	if !reflect.DeepEqual(s.ResponseHeaders, wantResp) {
+		t.Errorf("ResponseHeaders=%v, want %v", s.ResponseHeaders, wantResp)
 	}
 }
 
