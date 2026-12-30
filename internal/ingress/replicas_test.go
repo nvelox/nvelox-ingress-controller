@@ -28,7 +28,7 @@ func TestFollowerRendersRoutesButWritesNoStatus(t *testing.T) {
 		}},
 	}}
 	w := &writeCounter{}
-	c := newTestClient(t, w, testNodePortService(), testNode("node-1", "10.0.0.101"), ing)
+	c := newTestClient(t, w, testNodePortService(), testNode("node-1", "192.0.2.1"), ing)
 	r := testReconciler(t, c)
 	r.IsLeader = func() bool { return false }
 	if r.Ready() {

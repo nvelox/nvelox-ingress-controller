@@ -1,8 +1,5 @@
 # nvelox-ingress-controller — install/uninstall + dev workflow.
 #
-# Modeled on the ngris-operator Makefile so the same `make install
-# KUBECONFIG=… IMG=…` muscle memory works here.
-#
 # Pass KUBECONFIG=/path/to/file to target a specific cluster.
 # Falls back to the KUBECONFIG env var, then to kubectl's default
 # (~/.kube/config). Both kubectl and helm honor this var natively.

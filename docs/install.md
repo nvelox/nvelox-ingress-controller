@@ -32,7 +32,7 @@ Result:
 
 ```bash
 make install IMG=…                                    # required
-                INGRESS_CLASS=ngris-prod              # override class name
+                INGRESS_CLASS=nvelox-external         # override class name
                 DEFAULT_CLASS=true                    # mark cluster-default
                 SERVICE_TYPE=NodePort                 # for bare-metal / kind
                 NVELOX_IMG=ghcr.io/nvelox/nvelox:0.5  # pin sidecar version

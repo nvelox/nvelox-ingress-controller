@@ -206,13 +206,13 @@ func TestReconcileUnchangedStatusIssuesNoWrites(t *testing.T) {
 	w := &writeCounter{}
 	c := newTestClient(t, w,
 		testNodePortService(),
-		testNode("node-1", "10.0.0.101"),
-		testNode("node-2", "10.0.0.102"),
-		testNode("node-3", "10.0.0.103"),
+		testNode("node-1", "192.0.2.1"),
+		testNode("node-2", "192.0.2.2"),
+		testNode("node-3", "192.0.2.3"),
 		// Already-published status, in sorted order and in an older
 		// writer's rotated order: both hold the same address set.
-		testIngress("app", "sorted", "10.0.0.101", "10.0.0.102", "10.0.0.103"),
-		testIngress("app", "rotated", "10.0.0.103", "10.0.0.101", "10.0.0.102"),
+		testIngress("app", "sorted", "192.0.2.1", "192.0.2.2", "192.0.2.3"),
+		testIngress("app", "rotated", "192.0.2.3", "192.0.2.1", "192.0.2.2"),
 	)
 	r := testReconciler(t, c)
 
@@ -238,12 +238,12 @@ func TestReconcileChangedAddressesWritesOnceSorted(t *testing.T) {
 	w := &writeCounter{}
 	c := newTestClient(t, w,
 		testNodePortService(),
-		testNode("node-1", "10.0.0.101"),
-		testNode("node-2", "10.0.0.102"),
-		testNode("node-3", "10.0.0.103"),
-		testIngress("app", "a", "10.0.0.101", "10.0.0.102"), // node-3 is new
-		testIngress("app", "b"),                             // never published
-		notOurs,                                             // another class: never touched
+		testNode("node-1", "192.0.2.1"),
+		testNode("node-2", "192.0.2.2"),
+		testNode("node-3", "192.0.2.3"),
+		testIngress("app", "a", "192.0.2.1", "192.0.2.2"), // node-3 is new
+		testIngress("app", "b"),                           // never published
+		notOurs,                                           // another class: never touched
 	)
 	r := testReconciler(t, c)
 	if _, err := r.Reconcile(context.Background(), ctrl.Request{}); err != nil {
@@ -252,7 +252,7 @@ func TestReconcileChangedAddressesWritesOnceSorted(t *testing.T) {
 	if status, _ := w.get(); status != 2 {
 		t.Fatalf("first reconcile: got %d status writes, want 2 (one per owned Ingress)", status)
 	}
-	want := []string{"10.0.0.101", "10.0.0.102", "10.0.0.103"}
+	want := []string{"192.0.2.1", "192.0.2.2", "192.0.2.3"}
 	for _, name := range []string{"a", "b"} {
 		if got := lbIPs(t, c, "app", name); !slices.Equal(got, want) {
 			t.Errorf("app/%s status = %v, want %v", name, got, want)
@@ -316,7 +316,7 @@ func TestIngressEventFilter(t *testing.T) {
 
 	statusOnly := base.DeepCopy()
 	statusOnly.ResourceVersion = "2"
-	statusOnly.Status.LoadBalancer.Ingress = []networkingv1.IngressLoadBalancerIngress{{IP: "10.0.0.101"}}
+	statusOnly.Status.LoadBalancer.Ingress = []networkingv1.IngressLoadBalancerIngress{{IP: "192.0.2.1"}}
 
 	specChanged := base.DeepCopy()
 	specChanged.Generation = 4
