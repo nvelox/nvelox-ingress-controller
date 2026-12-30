@@ -50,14 +50,13 @@ publishStatus:
 # replaces XFF with the upstream's peer address — so every backend logs
 # the proxy IP, not the real client.
 #
-# This deployment sits behind the public edge GW nvelox (10.0.0.140) and
-# the internal GW (10.0.0.131), reached over the pod/node networks, so
-# trust the internal ranges:
-#   trustedProxies: "10.0.0.0/8"
-# (covers nodes 10.0.0.x + pods 10.1.0.0/16 + both GW VIPs). Narrow it to
-# the specific GW + pod/node CIDRs if you want a tighter trust boundary.
-# NOTE: the TRUE edge (public GW) must still SEE the real client IP — set
-# trusted_proxies there too, and ensure no SNAT strips it before the edge.
+# Set this to the private proxy / load-balancer / node CIDRs in front of
+# this cluster so X-Forwarded-For is preserved (for example "10.0.0.0/8"
+# for a private RFC 1918 network). Narrow it to the specific upstream proxy
+# and pod/node CIDRs for a tighter trust boundary, or set "" if clients
+# connect directly to this controller without an upstream proxy.
+# NOTE: the edge proxy in front must also preserve the real client IP
+# without intermediate SNAT stripping it.
 trustedProxies: "10.0.0.0/8"
 
 replicas: 1  # ignored when autoscaling.enabled

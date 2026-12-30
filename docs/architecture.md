@@ -1,6 +1,6 @@
 # nvelox-ingress-controller architecture
 
-nvelox-ingress-controller is a Kubernetes Ingress controller that runs in the same pod as an nvelox proxy. It watches the Ingresses of its IngressClass, renders all of them into one nvelox YAML fragment on a shared volume, and sends nvelox a SIGHUP so it hot-reloads (`internal/ingress/reconciler.go:72-166`, `internal/reloader/reloader.go:54-110`). ngris runs it twice. The platform install (class `nvelox`) serves the platform charts' Ingresses behind the internal and public gateways. The tenant install (class `nvelox-tenant`) is what the edge tunnel-server dials to reach managed apps in the tenant cluster.
+nvelox-ingress-controller is a Kubernetes Ingress controller that runs in the same pod as an nvelox proxy. It watches the Ingresses of its IngressClass, renders all of them into one nvelox YAML fragment on a shared volume, and sends nvelox a SIGHUP so it hot-reloads (`internal/ingress/reconciler.go:72-166`, `internal/reloader/reloader.go:54-110`). Multiple instances can run in the same cluster (or across clusters) by setting a distinct `--ingress-class` on each deployment.
 
 ## At a glance
 
@@ -11,7 +11,6 @@ nvelox-ingress-controller is a Kubernetes Ingress controller that runs in the sa
 | Entrypoint | `main()` (`main.go:72`); image entrypoint `/usr/local/bin/nvelox-ingress-controller` (`Dockerfile:22`) |
 | Ports | Controller: `:8082` metrics, `:8083` healthz/readyz (`main.go:113-116`). nvelox sidecar: `:8080` HTTP, `:8443` HTTPS, `:9090` metrics (`deploy/helm/nvelox-ingress-controller/values.yaml:91-103`). The Service maps 80 and 443 onto them (`deploy/helm/nvelox-ingress-controller/templates/service.yaml:36-47`) |
 | How it runs | One Deployment, one pod with two containers (`controller`, `nvelox`) and `shareProcessNamespace: true`, 1 replica by default (`deploy/helm/nvelox-ingress-controller/templates/deployment.yaml:47`, `deploy/helm/nvelox-ingress-controller/values.yaml:63`) |
-| ngris installs | Platform: class `nvelox`, reached on node ports 4115 (HTTP) and 16322 (HTTPS) of nodes 10.0.0.101-103. Tenant: Ansible-rendered manifests, class `nvelox-tenant`, NodePort 16233, HTTP only |
 | State | No database. The rendered config and TLS files live on pod emptyDirs; the last config hash is in memory |
 | Main dependencies | kube-apiserver (watches and status patches), the nvelox process in the same pod (files and SIGHUP) |
 
@@ -19,24 +18,19 @@ nvelox-ingress-controller is a Kubernetes Ingress controller that runs in the sa
 
 ```mermaid
 flowchart LR
-    worker["managed-runtime-worker"] -->|"create/update Ingress"| apiServer["kube-apiserver"]
-    charts["platform Helm charts"] -->|"Ingress with spec.tls"| apiServer
+    workloads["Ingress manifests / Helm charts"] -->|"create/update Ingress"| apiServer["kube-apiserver"]
     controller["nvelox-ingress-controller"] -->|"list/watch, patch status"| apiServer
     controller -->|"write k8s.yaml and TLS files"| volumes["shared emptyDirs"]
     controller -->|"SIGHUP"| nvelox["nvelox sidecar"]
     volumes -->|"read on start and reload"| nvelox
-    tunnel["tunnel-server edge"] -->|"HTTP, NodePort 16233 (tenant)"| nvelox
-    internalGw["internal GW"] -->|"HTTP, node port 4115 (platform)"| nvelox
-    publicGw["public GW"] -->|"HTTPS, node port 16322 (platform)"| nvelox
+    clients["LoadBalancer / upstream proxy"] -->|"HTTP / HTTPS via Service"| nvelox
     nvelox -->|"HTTP to pod IP or Service DNS"| backends["backend pods"]
 ```
 
 - **kube-apiserver.** The manager watches Ingress, Service and EndpointSlice, plus Secret only with `--watch-tls-secrets` (`main.go:205-219`). IngressClass, ConfigMap and Node are read on demand (`internal/ingress/reconciler.go:182`, `internal/ingress/reconciler.go:201`, `internal/ingress/reconciler.go:401`). The controller writes only `status.loadBalancer` on owned Ingresses (`internal/ingress/reconciler.go:360-362`).
 - **nvelox sidecar.** The base config includes `/etc/nvelox/conf.d/*.yaml` (`deploy/helm/nvelox-ingress-controller/values.yaml:95-105`), and the controller writes `conf.d/k8s.yaml` (`main.go:93`). On SIGHUP nvelox reloads the whole config and, if validation fails, keeps what it had (`nvelox/main.go:93-102`).
-- **managed-runtime-worker.** It creates one Ingress per tenant app: class `nvelox-tenant`, host `app-<app>.<account>.<suffix>`, path `/` (Prefix), the app Service on the app port, and no `tls` (`managed-runtime-worker/worker/ingress.go:76-115`). The default suffix is `apps.tenant.internal` (`managed-runtime-worker/config/config.go:479-480`).
-- **Platform charts.** Example: the api-server Ingress uses class `nvelox`, `nvelox.io/*` annotations and a TLS Secret (`deploy/helm/api-server/values.yaml:59-74`).
-- **tunnel-server.** It dials the tenant NodePort (`deploy/helm/tunnel-server/values-eu-fin.yaml:105`). The tenant host firewall only lets tunnel-server sources reach 16233 (`tf-infra/ansible/inventory/prod/group_vars/k8s_tenant/firewall.yml:27-35`).
-- **Gateways.** The internal GW's backends point at node port 4115 (`tf-infra/ansible/inventory/prod/group_vars/internal-gw/backends.yaml:150-155`). The public GW's point at 16322, with backend TLS that does not verify the certificate (`tf-infra/ansible/inventory/prod/group_vars/public-gw/backends.yaml:9-17`).
+- **Ingress resources.** Any workload or Helm chart can declare Ingresses targeting this controller's `--ingress-class`, with optional `nvelox.io/*` annotations and `spec.tls[]` Secrets (when `--watch-tls-secrets` is enabled).
+- **Fronting Service / upstream proxy.** A Kubernetes Service (LoadBalancer, NodePort, or ClusterIP behind an external load balancer or proxy) routes external HTTP/HTTPS traffic to the nvelox container's `:8080` and `:8443` ports. When running behind an upstream proxy, set `--trusted-proxies` so `X-Forwarded-For` is preserved.
 - **Backends.** nvelox connects to the Ready pod IPs from EndpointSlices, or to the Service DNS name when there are none (`internal/translator/translator.go:379-389`).
 
 ## Inside
@@ -148,7 +142,7 @@ sequenceDiagram
 
 - **Event fan-in.** Service and EndpointSlice events from any namespace all enqueue the same empty key (`main.go:206-211`, `main.go:248-250`), so a burst collapses into one pending item. No concurrency option is set (`main.go:168-174`), so reconciles run one at a time (the controller-runtime default).
 - **Which endpoints count.** Only Services that owned Ingresses reference are looked up (`internal/ingress/reconciler.go:252-283`). Endpoints marked `ready=false` are skipped; an unset `ready` counts as ready (`internal/ingress/reconciler.go:316-321`).
-- **Port matching.** The slice port is compared with the Service port named in the Ingress (`internal/ingress/reconciler.go:303-313`). EndpointSlice ports hold the endpoint (pod) port, so when a Service's `port` differs from its `targetPort` nothing matches. Such a backend silently falls back to the Service DNS name and kube-proxy (`internal/translator/translator.go:379-389`). Tenant app Services use `port == targetPort` (`managed-runtime-worker/worker/reconcile.go:996-1000`), so they get per-pod addresses.
+- **Port matching.** The slice port is compared with the Service port named in the Ingress (`internal/ingress/reconciler.go:303-313`). EndpointSlice ports hold the endpoint (pod) port, so when a Service's `port` differs from its `targetPort` nothing matches. Such a backend silently falls back to the Service DNS name and kube-proxy (`internal/translator/translator.go:379-389`). Services where `port == targetPort` match directly and get per-pod addresses.
 - **Server order.** Server lists are not sorted. A Service with more than one EndpointSlice can come back in a different order from the cache, which changes the hash and causes a reload (`internal/ingress/reconciler.go:300-330`).
 
 ### 4. Controller start and restart
@@ -234,7 +228,7 @@ The chart passes `--watch-tls-secrets` neither as a flag nor as an env var (`dep
 | `nvelox.io/strip-prefix` | path starting with `/` | this Ingress's routes | Switches to `path_regex` plus `rewrite`, only where the path starts with the prefix (`internal/translator/translator.go:413-428`) |
 | `nvelox.io/request-headers`, `nvelox.io/response-headers` | `Name: Value` per line | this Ingress's routes | `headers.request_add` / `response_add` (`internal/translator/translator.go:430-435`) |
 
-- **Shared limits.** A rate limit or allowlist on one plain-HTTP Ingress applies to every plain-HTTP Ingress on that controller. Platform charts set high limits for this reason (`deploy/helm/grafana/values.yaml:18-21`).
+- **Shared limits.** A rate limit or allowlist on one plain-HTTP Ingress applies to every plain-HTTP Ingress on that controller.
 - **Invalid values.** They are dropped and logged once per (Ingress, key, value) (`internal/annotations/annotations.go:366-383`).
 - **IngressClass parameters.** If our IngressClass has `spec.parameters` pointing to a ConfigMap (namespace `default` if none is given), its data becomes class-wide defaults. Keys work with or without the `nvelox.io/` prefix. The defaults are merged under each Ingress's own annotations (`internal/ingress/reconciler.go:180-238`, `internal/annotations/annotations.go:238-258`). `redirect-https` is not taken from the defaults. The class and the ConfigMap are not watched, so edits take effect on the next reconcile that something else triggers.
 
@@ -248,13 +242,11 @@ The chart passes `--watch-tls-secrets` neither as a flag nor as an env var (`dep
 **RBAC and scaling.**
 - **Chart ClusterRole.** It grants get/list/watch on ingresses, ingressclasses, services, endpoints, endpointslices, nodes, secrets and configmaps; update/patch on `ingresses/status`; and create/patch on events (`deploy/helm/nvelox-ingress-controller/templates/rbac.yaml:14-46`). Two grants go beyond what the code needs: cluster-wide Secret read, although the flag now defaults to off, and `endpoints`, which the code never uses.
 - **Leader election.** The Lease Role exists only when leader election is enabled (`deploy/helm/nvelox-ingress-controller/templates/rbac.yaml:62-95`). Scale-out works: every replica renders routes (see flow 4); the chart can autoscale (`autoscaling.*`), add a PDB (`podDisruptionBudget.*`) and spread replicas over nodes (`spreadAcrossNodes`).
-- **Tenant ClusterRole.** It drops secrets and configmaps (`tf-infra/ansible/roles/ngris-tenant-isolation/templates/ingress-controller-deployment.yaml.j2:62-100`). That works because tenant Ingresses have no `tls[]` and the tenant IngressClass has no parameters (`tf-infra/ansible/roles/ngris-tenant-isolation/templates/ingress-controller-deployment.yaml.j2:124-132`).
+- **Minimal RBAC.** Deployments that terminate TLS upstream (no `tls[]` Ingresses, `--watch-tls-secrets` off) and do not use IngressClass parameter ConfigMaps can omit Secret and ConfigMap permissions from the ClusterRole.
 
 **Build, release, install.**
-- **CI.** Push and PR to main run `go vet`, a gofmt check, `go test -race`, and `helm lint` plus `helm template` (`.github/workflows/ci.yml:28-65`). A `v*` tag builds the image and pushes it to `ghcr.io/<repo>` with tags `{{version}}`, `{{major}}.{{minor}}` and sha, then cuts a GitHub Release (`.github/workflows/ci.yml:67-122`). Unit tests cover only `annotations` and `translator`; `hack/smoke-test.sh` is a manual kind/helm end-to-end check (`Makefile:44-45`).
-- **Chart.** At this commit (tag v0.2.1) the chart still says version and appVersion 0.2.0 (`deploy/helm/nvelox-ingress-controller/Chart.yaml:5-6`). It pins controller 0.2.0 and nvelox v1.0.2 (`deploy/helm/nvelox-ingress-controller/values.yaml:73`, `deploy/helm/nvelox-ingress-controller/values.yaml:87`).
-- **Platform install.** The platform charts use class `nvelox` (for example `deploy/helm/api-server/values.yaml:61`), and the gateways reach it on 4115 and 16322. The values for that Helm release (node ports, image tags, TLS flag) are not committed in `deploy/` or `tf-infra/`.
-- **Tenant install.** An Ansible role renders a ServiceAccount, ClusterRole, IngressClass `nvelox-tenant`, ConfigMap, a 1-replica Deployment, and a NodePort Service that exposes HTTP only (80 → 16233). It applies them with `microk8s kubectl apply` (`tf-infra/ansible/roles/ngris-tenant-isolation/tasks/35-ingress-controller.yml:62-77`, `tf-infra/ansible/roles/ngris-tenant-isolation/templates/ingress-controller-deployment.yaml.j2:291-307`). It pins controller 0.2.1 and nvelox v1.1.1 and sets no `--watch-tls-secrets` (`tf-infra/ansible/roles/ngris-tenant-isolation/defaults/main.yml:606-611`, `tf-infra/ansible/roles/ngris-tenant-isolation/templates/ingress-controller-deployment.yaml.j2:200-211`). Its NetworkPolicy admits only the node CIDR on 8080, and allows egress only to app pods, kube-dns and the apiserver (`tf-infra/ansible/roles/ngris-tenant-isolation/templates/ingress-controller-networkpolicy.yaml.j2:54-140`).
+- **CI.** Push and PR to main run `go vet`, a gofmt check, `go test -race`, and `helm lint` plus `helm template` (`.github/workflows/ci.yml:28-65`). A `v*` tag builds the image and pushes it to `ghcr.io/<repo>` with tags `{{version}}`, `{{major}}.{{minor}}` and sha, then cuts a GitHub Release (`.github/workflows/ci.yml:67-122`). `hack/smoke-test.sh` is an optional kind/helm end-to-end check (`Makefile:44-45`).
+- **Chart.** The Helm chart lives in `deploy/helm/nvelox-ingress-controller/` (`Chart.yaml`, `values.yaml`, `templates/`). Override `ingressClass.name`, `service.*`, `controller.watchTLSSecrets`, and `trustedProxies` via a values file to match your cluster topology.
 
 **Failure modes.**
 
@@ -291,7 +283,6 @@ The chart passes `--watch-tls-secrets` neither as a flag nor as an env var (`dep
 | Write, hash gate, SIGHUP, PID lookup | `internal/reloader/reloader.go:54-183` |
 | Chart args, volumes, probes | `deploy/helm/nvelox-ingress-controller/templates/deployment.yaml:62-150` |
 | Chart RBAC | `deploy/helm/nvelox-ingress-controller/templates/rbac.yaml:14-95` |
-| Tenant-cluster install | `tf-infra/ansible/roles/ngris-tenant-isolation/templates/ingress-controller-deployment.yaml.j2:200-307` |
 | CI and release | `.github/workflows/ci.yml:28-122` |
 
 _Generated from nvelox-ingress-controller source at commit f1d69da on 2026-10-09. Every statement cites the code it comes from; if the code changes, this page should be re-checked._
