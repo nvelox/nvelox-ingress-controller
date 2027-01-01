@@ -54,6 +54,7 @@ Kubernetes Ingress controller that drives an [nvelox](https://github.com/nvelox/
 | Per-listener CIDR allow / deny | `nvelox.io/allow-cidrs`, `nvelox.io/deny-cidrs` | [10-cidr-acls.yaml](samples/10-cidr-acls.yaml) |
 | Strip URL prefix before forwarding | `nvelox.io/strip-prefix` | [11-strip-prefix.yaml](samples/11-strip-prefix.yaml) |
 | Request / response header injection | `nvelox.io/{request,response}-headers` | [12-headers.yaml](samples/12-headers.yaml) |
+| TLS to the backend (encrypted; its certificate isn't checked) | `nvelox.io/backend-tls: "true"` | [15-backend-tls.yaml](samples/15-backend-tls.yaml) |
 | Cluster-wide annotation defaults | `IngressClass.spec.parameters` → ConfigMap | [13-class-defaults.yaml](samples/13-class-defaults.yaml) |
 | Per-pod direct routing (bypass kube-proxy) | EndpointSlices watch (automatic) | n/a — transparent |
 | `Ingress.status.loadBalancer` publishing | Service-IP discovery (automatic) | n/a — transparent |

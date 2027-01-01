@@ -411,3 +411,28 @@ func TestParse_CIDRs_BothSet(t *testing.T) {
 		t.Errorf("DenyCIDRs=%v", s.DenyCIDRs)
 	}
 }
+
+func TestParse_BackendTLS(t *testing.T) {
+	// Same reading as redirect-https: anything strconv.ParseBool doesn't
+	// know is logged and dropped.
+	for v, want := range map[string]bool{
+		"true": true, "TRUE": true, "1": true,
+		"false": false, "0": false,
+		"yes": false, "TRUE ": false, "": false,
+	} {
+		t.Run(v, func(t *testing.T) {
+			if s := Parse(ing(map[string]string{KeyBackendTLS: v})); s.BackendTLS != want {
+				t.Errorf("BackendTLS=%v for %q, want %v", s.BackendTLS, v, want)
+			}
+		})
+	}
+}
+
+func TestMerge_BackendTLSNotTakenFromDefaults(t *testing.T) {
+	if Merge(Spec{BackendTLS: true}, Spec{}).BackendTLS {
+		t.Error("a class default turned BackendTLS on: an Ingress couldn't turn it off")
+	}
+	if !Merge(Spec{}, Spec{BackendTLS: true}).BackendTLS {
+		t.Error("the Ingress's own BackendTLS got lost")
+	}
+}

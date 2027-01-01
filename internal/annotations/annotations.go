@@ -45,6 +45,7 @@ const (
 	KeyStripPrefix        = Prefix + "strip-prefix"
 	KeyRequestHeaders     = Prefix + "request-headers"
 	KeyResponseHeaders    = Prefix + "response-headers"
+	KeyBackendTLS         = Prefix + "backend-tls"
 )
 
 // Spec is the fully-parsed annotation bundle for one Ingress. Every
@@ -107,6 +108,12 @@ type Spec struct {
 	// Bad lines (no colon, empty name) are dropped + logged.
 	RequestHeaders  map[string]string
 	ResponseHeaders map[string]string
+
+	// BackendTLS, when true, makes nvelox connect over TLS to every
+	// backend this Ingress references (a program that serves HTTPS
+	// itself). The connection is encrypted; whose certificate the
+	// backend presents is NOT checked.
+	BackendTLS bool
 }
 
 // Parse extracts the Spec from an Ingress's annotations. Invalid
@@ -182,6 +189,14 @@ func ParseAnnotations(id string, a map[string]string) Spec {
 
 	s.RequestHeaders = parseHeaderList(id, KeyRequestHeaders, a, true)
 	s.ResponseHeaders = parseHeaderList(id, KeyResponseHeaders, a, false)
+
+	if v, ok := a[KeyBackendTLS]; ok {
+		if b, err := strconv.ParseBool(v); err == nil {
+			s.BackendTLS = b
+		} else {
+			logBadValue(id, KeyBackendTLS, v, err)
+		}
+	}
 
 	return s
 }
@@ -265,7 +280,7 @@ var errHeaderBadLine = parseErr("expected 'Name: Value' per line")
 // the defaults fill in everything else.
 //
 // Semantics per field (chosen to surprise least):
-//   - RedirectHTTPS  — currently ignored from defaults. Our parser
+//   - RedirectHTTPS, BackendTLS — currently ignored from defaults. Our parser
 //     can't distinguish "annotation absent" from
 //     "annotation=false", so a default of true
 //     can't be safely overridden by an Ingress

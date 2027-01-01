@@ -248,9 +248,19 @@ type tryFilesBlock struct {
 // tripped nvelox's pre-flight validator: "cannot unmarshal !!map into
 // string". Don't reintroduce the struct form.
 type backend struct {
-	Name          string       `yaml:"name" json:"name"`
-	Servers       []string     `yaml:"servers" json:"servers"`
-	StickySession *stickyBlock `yaml:"sticky_session,omitempty" json:"sticky_session,omitempty"`
+	Name          string           `yaml:"name" json:"name"`
+	Servers       []string         `yaml:"servers" json:"servers"`
+	StickySession *stickyBlock     `yaml:"sticky_session,omitempty" json:"sticky_session,omitempty"`
+	BackendTLS    *backendTLSBlock `yaml:"backend_tls,omitempty" json:"backend_tls,omitempty"`
+}
+
+// backendTLSBlock models nvelox's backend-level `backend_tls`. Insecure
+// is always set: an Ingress doesn't say which authority signed the
+// backend's certificate, so the connection is encrypted but the
+// certificate isn't verified.
+type backendTLSBlock struct {
+	Enabled  bool `yaml:"enabled" json:"enabled"`
+	Insecure bool `yaml:"insecure" json:"insecure"`
 }
 
 // stickyBlock models nvelox's backend-level session affinity (see
@@ -414,6 +424,9 @@ func Render(in Inputs) ([]byte, error) {
 	// if they disagree on sticky-cookie name, we pick the first one
 	// the iteration encounters. Stable thanks to the ingress sort.
 	stickyCookies := map[string]string{}
+	// Backends at least one Ingress marks as speaking TLS. A port speaks
+	// TLS or it doesn't, so one Ingress is enough, in any order.
+	backendTLS := map[string]bool{}
 	// Per-HTTPS-listener CIDR filters.
 	allowCIDRs := map[string]map[string]struct{}{} // listener-key → set of cidr
 	denyCIDRs := map[string]map[string]struct{}{}
@@ -527,6 +540,9 @@ func Render(in Inputs) ([]byte, error) {
 					if _, ok := stickyCookies[bName]; !ok {
 						stickyCookies[bName] = ann.StickyCookie
 					}
+				}
+				if ann.BackendTLS {
+					backendTLS[bName] = true
 				}
 
 				r := buildRoute(host, p, bName, ann)
@@ -685,6 +701,9 @@ func Render(in Inputs) ([]byte, error) {
 				CookieName: cookie,
 				TTL:        "1h",
 			}
+		}
+		if backendTLS[n] {
+			b.BackendTLS = &backendTLSBlock{Enabled: true, Insecure: true}
 		}
 		cfg.Backends = append(cfg.Backends, b)
 	}
