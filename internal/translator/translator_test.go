@@ -1740,3 +1740,94 @@ func TestBUG_IC_4_RedirectHTTPSDedupedAcrossIngresses(t *testing.T) {
 		t.Errorf("expected exactly 1 redirect across 2 Ingresses sharing a TLS host, got %d:\n%s", n, got)
 	}
 }
+
+func TestRender_BackendTLS(t *testing.T) {
+	render := func(ann map[string]string) string {
+		i := ingress("default", "secure",
+			[]networkingv1.IngressRule{
+				rule("secure.example.com", pathSpec{"/", "secure-svc", 8443}),
+			}, nil)
+		i.Annotations = ann
+		got, err := Render(Inputs{
+			HTTPPort: 8080, HTTPSPort: 8443,
+			Ingresses:         []networkingv1.Ingress{i},
+			EndpointAddresses: map[string][]string{"default/secure-svc/8443": {"10.0.0.7:8443"}},
+		})
+		if err != nil {
+			t.Fatalf("Render: %v", err)
+		}
+		return string(got)
+	}
+	bName := backendName("default", "secure-svc", 8443)
+	plain := `backends:
+- name: ` + bName + `
+  servers:
+  - 10.0.0.7:8443
+listeners:
+- bind: :8080
+  name: k8s-http
+  protocol: http
+  routes:
+  - backend: ` + bName + `
+    match:
+      host: secure.example.com
+      path_prefix: /
+`
+	for name, ann := range map[string]map[string]string{
+		"absent": nil,
+		"false":  {"nvelox.io/backend-tls": "false"},
+		"yes":    {"nvelox.io/backend-tls": "yes"},
+	} {
+		if got := render(ann); got != plain {
+			t.Errorf("%s: mismatch\n--- want ---\n%s\n--- got ---\n%s", name, plain, got)
+		}
+	}
+	want := strings.Replace(plain, "- name: "+bName, `- backend_tls:
+    enabled: true
+    insecure: true
+  name: `+bName, 1)
+	if got := render(map[string]string{"nvelox.io/backend-tls": "true"}); got != want {
+		t.Errorf("true: mismatch\n--- want ---\n%s\n--- got ---\n%s", want, got)
+	}
+}
+
+func TestRender_BackendTLS_OneIngressIsEnough(t *testing.T) {
+	// "first" makes the backend, "second" finds it made: the block must
+	// be there whichever of the two carries the annotation, and only on
+	// the backend they share.
+	for _, annotated := range []string{"first", "second"} {
+		t.Run(annotated, func(t *testing.T) {
+			var ings []networkingv1.Ingress
+			for _, name := range []string{"first", "second"} {
+				i := ingress("default", name,
+					[]networkingv1.IngressRule{
+						rule(name+".example.com", pathSpec{"/", "secure-svc", 8443}),
+					}, nil)
+				if name == annotated {
+					i.Annotations = map[string]string{"nvelox.io/backend-tls": "true"}
+				}
+				ings = append(ings, i)
+			}
+			ings = append(ings, ingress("default", "third",
+				[]networkingv1.IngressRule{
+					rule("third.example.com", pathSpec{"/", "plain-svc", 8080}),
+				}, nil))
+			got, err := Render(Inputs{HTTPPort: 8080, HTTPSPort: 8443, Ingresses: ings})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			var cfg nveloxConfig
+			if err := yaml.Unmarshal(got, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Backends) != 2 {
+				t.Fatalf("expected 2 backends, render:\n%s", got)
+			}
+			for _, b := range cfg.Backends {
+				if on := b.BackendTLS != nil && b.BackendTLS.Enabled; on != (b.Name == backendName("default", "secure-svc", 8443)) {
+					t.Errorf("backend %s: TLS %v, render:\n%s", b.Name, on, got)
+				}
+			}
+		})
+	}
+}

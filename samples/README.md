@@ -20,6 +20,7 @@ supports today. Each file is self-contained — apply directly with
 | [12-headers.yaml](12-headers.yaml)                  | `nvelox.io/request-headers` / `response-headers` — per-route header injection |
 | [13-class-defaults.yaml](13-class-defaults.yaml)    | `IngressClass.spec.parameters` → ConfigMap → cluster-wide annotation defaults |
 | [14-named-port.yaml](14-named-port.yaml)            | Backend referenced by `port.name` instead of `port.number` (named-port resolution) |
+| [15-backend-tls.yaml](15-backend-tls.yaml)          | `nvelox.io/backend-tls: "true"` — TLS to a backend that serves HTTPS itself (its certificate isn't checked) |
 
 ## Quick smoke test
 

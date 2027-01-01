@@ -1,0 +1,59 @@
+# Connect over TLS to a backend that serves HTTPS itself.
+#
+# nvelox.io/backend-tls: "true"  → nvelox speaks TLS to every backend
+# this Ingress references. Without it nvelox speaks plain HTTP, which a
+# program that only serves HTTPS answers with an error.
+#
+# What it protects: the connection from nvelox to the pod is encrypted.
+# What it doesn't: whose certificate the backend presents isn't checked
+# (an Ingress doesn't say which authority signed it), so a self-signed
+# one works and nobody is warned if it changes.
+#
+# When several Ingresses reference the same Service port, one of them
+# with the annotation is enough.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: echo-tls
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: echo-tls } }
+  template:
+    metadata: { labels: { app: echo-tls } }
+    spec:
+      containers:
+        - name: echo
+          # Serves HTTPS on 8443 with a self-signed certificate.
+          image: mendhak/http-https-echo:35
+          ports: [{ containerPort: 8443 }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: echo-tls }
+spec:
+  selector: { app: echo-tls }
+  ports: [{ port: 8443, targetPort: 8443 }]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: echo-backend-tls
+  annotations:
+    nvelox.io/backend-tls: "true"
+spec:
+  ingressClassName: nvelox
+  rules:
+    - host: backend-tls.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: echo-tls
+                port: { number: 8443 }
+
+# After applying:
+#   curl -H 'Host: backend-tls.example.com' http://<NODE_IP>:<NodePort>/
+#     → the echo program's JSON answer, with "protocol": "https"
