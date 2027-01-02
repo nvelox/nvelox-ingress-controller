@@ -124,6 +124,11 @@ type Inputs struct {
 	// cluster. Nil disables the filter for backward compatibility in
 	// standalone unit tests.
 	ValidTLSSecrets map[types.NamespacedName]bool
+
+	// BackendCAFile, when non-empty, is emitted as backend_tls.ca_cert for
+	// backends that verify their upstream certificate via
+	// nvelox.io/backend-tls-server-name. Empty verifies against system roots.
+	BackendCAFile string
 }
 
 // nveloxConfig is the minimal slice of nvelox.yaml we render. Extra
@@ -254,13 +259,15 @@ type backend struct {
 	BackendTLS    *backendTLSBlock `yaml:"backend_tls,omitempty" json:"backend_tls,omitempty"`
 }
 
-// backendTLSBlock models nvelox's backend-level `backend_tls`. Insecure
-// is always set: an Ingress doesn't say which authority signed the
-// backend's certificate, so the connection is encrypted but the
-// certificate isn't verified.
+// backendTLSBlock models nvelox's backend-level `backend_tls`.
+// Insecure is set only for nvelox.io/backend-tls without certificate
+// verification; when nvelox.io/backend-tls-server-name is set, insecure
+// is omitted so nvelox always verifies the backend certificate.
 type backendTLSBlock struct {
-	Enabled  bool `yaml:"enabled" json:"enabled"`
-	Insecure bool `yaml:"insecure" json:"insecure"`
+	Enabled    bool   `yaml:"enabled" json:"enabled"`
+	Insecure   bool   `yaml:"insecure,omitempty" json:"insecure,omitempty"`
+	CACert     string `yaml:"ca_cert,omitempty" json:"ca_cert,omitempty"`
+	ServerName string `yaml:"server_name,omitempty" json:"server_name,omitempty"`
 }
 
 // stickyBlock models nvelox's backend-level session affinity (see
@@ -425,8 +432,12 @@ func Render(in Inputs) ([]byte, error) {
 	// the iteration encounters. Stable thanks to the ingress sort.
 	stickyCookies := map[string]string{}
 	// Backends at least one Ingress marks as speaking TLS. A port speaks
-	// TLS or it doesn't, so one Ingress is enough, in any order.
+	// TLS or it doesn't, so one Ingress is enough, in any order. If any
+	// Ingress requests certificate verification (backend-tls-server-name),
+	// verification wins over unchecked backend-tls.
 	backendTLS := map[string]bool{}
+	backendVerify := map[string]bool{}
+	backendServerName := map[string]string{}
 	// Per-HTTPS-listener CIDR filters.
 	allowCIDRs := map[string]map[string]struct{}{} // listener-key → set of cidr
 	denyCIDRs := map[string]map[string]struct{}{}
@@ -543,6 +554,14 @@ func Render(in Inputs) ([]byte, error) {
 				}
 				if ann.BackendTLS {
 					backendTLS[bName] = true
+				}
+				if ann.BackendTLSVerify {
+					backendVerify[bName] = true
+					if ann.BackendTLSServerName != "" {
+						if _, ok := backendServerName[bName]; !ok {
+							backendServerName[bName] = ann.BackendTLSServerName
+						}
+					}
 				}
 
 				r := buildRoute(host, p, bName, ann)
@@ -702,7 +721,13 @@ func Render(in Inputs) ([]byte, error) {
 				TTL:        "1h",
 			}
 		}
-		if backendTLS[n] {
+		if backendVerify[n] {
+			b.BackendTLS = &backendTLSBlock{
+				Enabled:    true,
+				CACert:     in.BackendCAFile,
+				ServerName: backendServerName[n],
+			}
+		} else if backendTLS[n] {
 			b.BackendTLS = &backendTLSBlock{Enabled: true, Insecure: true}
 		}
 		cfg.Backends = append(cfg.Backends, b)

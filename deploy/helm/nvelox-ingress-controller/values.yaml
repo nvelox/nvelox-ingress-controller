@@ -89,7 +89,7 @@ spreadAcrossNodes: false
 controller:
   image:
     repository: ghcr.io/nvelox/nvelox-ingress-controller
-    tag: 0.2.2  # defaults to .Chart.AppVersion
+    tag: ""  # defaults to .Chart.AppVersion
     pullPolicy: IfNotPresent
   # Serve HTTPS for Ingress spec.tls[] hosts at this ingress: the controller
   # watches Secrets and writes each referenced kubernetes.io/tls Secret to
@@ -102,6 +102,11 @@ controller:
   # resourceNames=[defaultsConfigMap] (get only) instead of cluster-wide
   # ConfigMap access.
   defaultsConfigMap: ""
+  # Optional PEM certificate bundle of the authority that signs HTTPS backend
+  # certificates. Rendered as a ConfigMap and mounted into both containers.
+  # Empty verifies against the system CA roots when
+  # nvelox.io/backend-tls-server-name is set on an Ingress.
+  backendCA: ""
   resources:
     requests:
       cpu: 50m

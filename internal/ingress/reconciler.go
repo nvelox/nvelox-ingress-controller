@@ -17,6 +17,7 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"log/slog"
 	"net"
@@ -52,6 +53,7 @@ type Reconciler struct {
 	HTTPPort           int                // nvelox-side bind for HTTP listener
 	HTTPSPort          int                // nvelox-side bind for HTTPS listener
 	TLSCertDir         string             // shared volume mount inside nvelox container
+	BackendCAFile      string             // optional PEM CA bundle mounted into both containers for backend TLS verification
 	DefaultBackendRoot string             // empty dir mount used as nvelox `static.root` for the catch-all 404
 	Reload             *reloader.Reloader // signals nvelox after a successful write
 
@@ -86,6 +88,31 @@ type Reconciler struct {
 // Ready reports whether this replica's nvelox has a rendered config applied. Until
 // then the pod must not receive traffic: it would only answer the catch-all 404.
 func (r *Reconciler) Ready() bool { return r.ready.Load() }
+
+// UsableBackendCA checks that path can be read and contains at least one valid PEM
+// certificate. When path is empty, it returns "". When path is missing, unreadable,
+// or malformed, it logs an error and returns "" so nvelox reload stays healthy for
+// other services while verified backends check against system CAs instead of
+// falling back to unchecked TLS.
+func UsableBackendCA(path string) string {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return ""
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		slog.Error("backend CA file unreadable; omitting ca_cert so verified backends check system CAs",
+			"path", path, "err", err)
+		return ""
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(data) {
+		slog.Error("backend CA file has no valid PEM certificate; omitting ca_cert so verified backends check system CAs",
+			"path", path)
+		return ""
+	}
+	return path
+}
 
 func (r *Reconciler) leader() bool { return r.IsLeader == nil || r.IsLeader() }
 
@@ -170,6 +197,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		TrustedProxies:      r.TrustedProxies,
 		EnableTLSListeners:  r.WatchTLSSecrets,
 		ValidTLSSecrets:     validTLSSecrets,
+		BackendCAFile:       UsableBackendCA(r.BackendCAFile),
 	})
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("translate: %w", err)

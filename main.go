@@ -80,6 +80,7 @@ func main() {
 		pidFile            string
 		procName           string
 		tlsCertDir         string
+		backendCAFile      string
 		defaultBackendRoot string
 		publishService     string
 		trustedProxiesRaw  string
@@ -102,6 +103,8 @@ func main() {
 		"Process name fallback when pid_file is missing (e.g. during nvelox startup).")
 	flag.StringVar(&tlsCertDir, "tls-cert-dir", envOr("TLS_CERT_DIR", "/etc/nvelox/tls"),
 		"Directory where the controller materializes Secret.tls.crt/tls.key for nvelox to read.")
+	flag.StringVar(&backendCAFile, "backend-ca-file", envOr("BACKEND_CA_FILE", ""),
+		"Optional PEM CA bundle file used to verify backend HTTPS certificates when nvelox.io/backend-tls-server-name is set.")
 	flag.StringVar(&defaultBackendRoot, "default-backend-root", envOr("DEFAULT_BACKEND_ROOT", "/etc/nvelox/default-www"),
 		"Path nvelox's static catch-all uses as root. Must point at an empty directory mounted into the nvelox container — every $uri misses, fallback returns 404. Set to empty string to disable the catch-all (port refuses connections until first Ingress).")
 	flag.StringVar(&trustedProxiesRaw, "trusted-proxies", envOr("TRUSTED_PROXIES", ""),
@@ -210,6 +213,7 @@ func main() {
 		HTTPPort:           httpPort,
 		HTTPSPort:          httpsPort,
 		TLSCertDir:         tlsCertDir,
+		BackendCAFile:      backendCAFile,
 		DefaultBackendRoot: defaultBackendRoot,
 		PublishService:     publishService,
 		TrustedProxies:     trustedProxies,

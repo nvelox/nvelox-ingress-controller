@@ -14,3 +14,16 @@ metadata:
 data:
   nvelox.yaml: |
 {{ .Values.nvelox.config | indent 4 }}
+{{- if .Values.controller.backendCA }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "nvelox-ingress-controller.fullname" . }}-backend-ca
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nvelox-ingress-controller.labels" . | nindent 4 }}
+data:
+  ca.crt: |
+{{ .Values.controller.backendCA | indent 4 }}
+{{- end }}

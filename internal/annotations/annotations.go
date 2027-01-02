@@ -36,16 +36,17 @@ const Prefix = "nvelox.io/"
 // Named keys — exported so tests + samples can reference them by
 // name without re-typing the prefix.
 const (
-	KeyRedirectHTTPS      = Prefix + "redirect-https"
-	KeyRateLimitPerSecond = Prefix + "rate-limit-per-second"
-	KeyRateLimitPerMinute = Prefix + "rate-limit-per-minute"
-	KeyStickyCookie       = Prefix + "sticky-cookie"
-	KeyAllowCIDRs         = Prefix + "allow-cidrs"
-	KeyDenyCIDRs          = Prefix + "deny-cidrs"
-	KeyStripPrefix        = Prefix + "strip-prefix"
-	KeyRequestHeaders     = Prefix + "request-headers"
-	KeyResponseHeaders    = Prefix + "response-headers"
-	KeyBackendTLS         = Prefix + "backend-tls"
+	KeyRedirectHTTPS        = Prefix + "redirect-https"
+	KeyRateLimitPerSecond   = Prefix + "rate-limit-per-second"
+	KeyRateLimitPerMinute   = Prefix + "rate-limit-per-minute"
+	KeyStickyCookie         = Prefix + "sticky-cookie"
+	KeyAllowCIDRs           = Prefix + "allow-cidrs"
+	KeyDenyCIDRs            = Prefix + "deny-cidrs"
+	KeyStripPrefix          = Prefix + "strip-prefix"
+	KeyRequestHeaders       = Prefix + "request-headers"
+	KeyResponseHeaders      = Prefix + "response-headers"
+	KeyBackendTLS           = Prefix + "backend-tls"
+	KeyBackendTLSServerName = Prefix + "backend-tls-server-name"
 )
 
 // Spec is the fully-parsed annotation bundle for one Ingress. Every
@@ -114,6 +115,15 @@ type Spec struct {
 	// itself). The connection is encrypted; whose certificate the
 	// backend presents is NOT checked.
 	BackendTLS bool
+
+	// BackendTLSServerName, when non-empty, enables verified TLS to
+	// every backend this Ingress references and checks that the server
+	// certificate matches this DNS name (without insecure mode).
+	// BackendTLSVerify is set whenever nvelox.io/backend-tls-server-name
+	// is present so a malformed value refuses rather than falling back
+	// to unchecked TLS.
+	BackendTLSServerName string
+	BackendTLSVerify     bool
 }
 
 // Parse extracts the Spec from an Ingress's annotations. Invalid
@@ -198,6 +208,16 @@ func ParseAnnotations(id string, a map[string]string) Spec {
 		}
 	}
 
+	if v, ok := a[KeyBackendTLSServerName]; ok {
+		s.BackendTLSVerify = true
+		trimmed := strings.TrimSpace(v)
+		if validTLSServerName(trimmed) {
+			s.BackendTLSServerName = trimmed
+		} else {
+			logBadValue(id, KeyBackendTLSServerName, v, errInvalidServerName)
+		}
+	}
+
 	return s
 }
 
@@ -209,7 +229,32 @@ var (
 	errHeaderBadValue    = parseErr("invalid HTTP header value")
 	errHeaderBlocked     = parseErr("reserved HTTP request header is not allowed")
 	errCIDRInvalid       = parseErr("invalid IP address or CIDR")
+	errInvalidServerName = parseErr("invalid TLS server name")
 )
+
+func validTLSServerName(s string) bool {
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	if _, err := netip.ParseAddr(s); err == nil {
+		return false
+	}
+	for _, label := range strings.Split(s, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+	}
+	return true
+}
 
 // isBlockedRequestHeader reports whether a request header name is reserved
 // and must not be injected by tenant/Ingress annotations.
@@ -307,6 +352,10 @@ func Merge(defaults, override Spec) Spec {
 	}
 	if out.StripPrefix == "" {
 		out.StripPrefix = defaults.StripPrefix
+	}
+	if !out.BackendTLSVerify && defaults.BackendTLSVerify {
+		out.BackendTLSVerify = true
+		out.BackendTLSServerName = defaults.BackendTLSServerName
 	}
 	if defaults.AllowCIDRsFailClosed || override.AllowCIDRsFailClosed {
 		out.AllowCIDRsFailClosed = true

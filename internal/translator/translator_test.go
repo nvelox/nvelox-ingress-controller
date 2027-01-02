@@ -1831,3 +1831,124 @@ func TestRender_BackendTLS_OneIngressIsEnough(t *testing.T) {
 		})
 	}
 }
+
+func TestRender_BackendTLSVerified(t *testing.T) {
+	ing := ingress("default", "verified",
+		[]networkingv1.IngressRule{
+			rule("app.example.com", pathSpec{"/", "app-svc", 8443}),
+		}, nil)
+	ing.Annotations = map[string]string{
+		"nvelox.io/backend-tls-server-name": "app.example.com",
+	}
+	bName := backendName("default", "app-svc", 8443)
+
+	// With a CA file configured: emits enabled, ca_cert, server_name, and NO insecure.
+	gotWithCA, err := Render(Inputs{
+		HTTPPort: 8080, HTTPSPort: 8443,
+		BackendCAFile:     "/etc/nvelox/backend-ca/ca.crt",
+		Ingresses:         []networkingv1.Ingress{ing},
+		EndpointAddresses: map[string][]string{"default/app-svc/8443": {"10.0.0.8:8443"}},
+	})
+	if err != nil {
+		t.Fatalf("Render with CA: %v", err)
+	}
+	wantWithCA := `backends:
+- backend_tls:
+    ca_cert: /etc/nvelox/backend-ca/ca.crt
+    enabled: true
+    server_name: app.example.com
+  name: ` + bName + `
+  servers:
+  - 10.0.0.8:8443
+listeners:
+- bind: :8080
+  name: k8s-http
+  protocol: http
+  routes:
+  - backend: ` + bName + `
+    match:
+      host: app.example.com
+      path_prefix: /
+`
+	if string(gotWithCA) != wantWithCA {
+		t.Errorf("verified with CA mismatch\n--- want ---\n%s\n--- got ---\n%s", wantWithCA, gotWithCA)
+	}
+
+	// Without a CA file (empty chart value or broken file dropped by UsableBackendCA):
+	// omits ca_cert so nvelox checks system roots, and NEVER falls back to insecure.
+	gotNoCA, err := Render(Inputs{
+		HTTPPort: 8080, HTTPSPort: 8443,
+		Ingresses:         []networkingv1.Ingress{ing},
+		EndpointAddresses: map[string][]string{"default/app-svc/8443": {"10.0.0.8:8443"}},
+	})
+	if err != nil {
+		t.Fatalf("Render without CA: %v", err)
+	}
+	if strings.Contains(string(gotNoCA), "insecure") || strings.Contains(string(gotNoCA), "ca_cert") {
+		t.Errorf("verified without CA must omit ca_cert and insecure:\n%s", gotNoCA)
+	}
+	if !strings.Contains(string(gotNoCA), "server_name: app.example.com") {
+		t.Errorf("verified without CA missing server_name:\n%s", gotNoCA)
+	}
+
+	// Invalid server name alongside backend-tls: "true" must NOT fall back to insecure.
+	ingBad := ingress("default", "badname",
+		[]networkingv1.IngressRule{
+			rule("bad.example.com", pathSpec{"/", "bad-svc", 8443}),
+		}, nil)
+	ingBad.Annotations = map[string]string{
+		"nvelox.io/backend-tls":             "true",
+		"nvelox.io/backend-tls-server-name": "not a valid host/name",
+	}
+	gotBad, err := Render(Inputs{HTTPPort: 8080, HTTPSPort: 8443, Ingresses: []networkingv1.Ingress{ingBad}})
+	if err != nil {
+		t.Fatalf("Render bad server name: %v", err)
+	}
+	if strings.Contains(string(gotBad), "insecure") {
+		t.Errorf("invalid backend-tls-server-name must never fall back to insecure:\n%s", gotBad)
+	}
+	if !strings.Contains(string(gotBad), "enabled: true") {
+		t.Errorf("invalid backend-tls-server-name must keep backend_tls enabled:\n%s", gotBad)
+	}
+}
+
+func TestRender_BackendTLSVerifyWinsOverInsecure(t *testing.T) {
+	// Two Ingresses sharing one Service+port where one asks for unchecked backend-tls
+	// and the other asks for certificate verification: verification must win in both orders.
+	for _, verifiedIngress := range []string{"first", "second"} {
+		t.Run(verifiedIngress, func(t *testing.T) {
+			var ings []networkingv1.Ingress
+			for _, name := range []string{"first", "second"} {
+				i := ingress("default", name,
+					[]networkingv1.IngressRule{
+						rule(name+".example.com", pathSpec{"/", "shared-svc", 8443}),
+					}, nil)
+				if name == verifiedIngress {
+					i.Annotations = map[string]string{"nvelox.io/backend-tls-server-name": "shared.example.com"}
+				} else {
+					i.Annotations = map[string]string{"nvelox.io/backend-tls": "true"}
+				}
+				ings = append(ings, i)
+			}
+			got, err := Render(Inputs{
+				HTTPPort: 8080, HTTPSPort: 8443,
+				BackendCAFile: "/etc/nvelox/backend-ca/ca.crt",
+				Ingresses:     ings,
+			})
+			if err != nil {
+				t.Fatalf("Render: %v", err)
+			}
+			var cfg nveloxConfig
+			if err := yaml.Unmarshal(got, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Backends) != 1 || cfg.Backends[0].BackendTLS == nil {
+				t.Fatalf("expected 1 backend with backend_tls, got:\n%s", got)
+			}
+			bt := cfg.Backends[0].BackendTLS
+			if !bt.Enabled || bt.Insecure || bt.ServerName != "shared.example.com" || bt.CACert != "/etc/nvelox/backend-ca/ca.crt" {
+				t.Errorf("verification did not win: %+v\n%s", bt, got)
+			}
+		})
+	}
+}
