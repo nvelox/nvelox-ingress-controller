@@ -116,7 +116,7 @@ jobs:
             ### Docker Image
 
             ```
-            ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+            ghcr.io/${{ github.repository }}:${{ steps.meta.outputs.version }}
             ```
 
             ### Install
@@ -124,5 +124,5 @@ jobs:
             ```bash
             helm install nvelox-ingress-controller deploy/helm/nvelox-ingress-controller \
               --namespace nvelox-ingress --create-namespace \
-              --set controller.image.tag=${{ github.ref_name }}
+              --set controller.image.tag=${{ steps.meta.outputs.version }}
             ```

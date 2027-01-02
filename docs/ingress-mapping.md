@@ -54,6 +54,7 @@ All annotations use the `nvelox.io/` prefix. Invalid values are logged + skipped
 | `nvelox.io/request-headers`      | multi-line | "Name: Value" per line | Per-route `headers.request_add` — added to backend-bound requests. Bad lines dropped + logged. |
 | `nvelox.io/response-headers`     | multi-line | "Name: Value" per line | Per-route `headers.response_add` — added to client-bound responses. Bad lines dropped + logged. |
 | `nvelox.io/backend-tls`          | bool | `"true"` / `"false"` | When true, nvelox connects over TLS to the backend(s) this Ingress references, for programs that serve HTTPS themselves. Emits `backend_tls{enabled=true, insecure=true}`. The connection is encrypted, but whose certificate the backend presents isn't checked. One Ingress with it is enough when several reference the same backend. |
+| `nvelox.io/backend-tls-server-name` | string | DNS name (e.g. `"app.example.com"`) | Connects over TLS and verifies the backend certificate against this server name (no `insecure`). Uses the CA bundle mounted from `controller.backendCA`, or the system CA roots when empty. When multiple Ingresses share a backend, certificate verification wins over `backend-tls`. If the CA file is missing or malformed, `ca_cert` is omitted (never falls back to unchecked) so other services keep reloading cleanly. |
 
 **CIDR scope (important):** `ip_allowlist` / `ip_denylist` are per-listener. HTTPS host = own listener = isolated filters. The shared `k8s-http` listener UNIONs both lists across contributing Ingresses; deny is safely additive but a strict allow-cidrs on one HTTP Ingress restricts every neighbour on the shared listener too. Route the strict-allowlist host through HTTPS for true isolation.
 
@@ -67,7 +68,7 @@ Merge semantics:
 
 | Field type | Merge rule |
 |---|---|
-| Scalar (rate-limit-*, sticky-cookie, strip-prefix) | Non-zero / non-empty per-Ingress wins; else default applies |
+| Scalar (rate-limit-*, sticky-cookie, strip-prefix, backend-tls-server-name) | Non-zero / non-empty per-Ingress wins; else default applies |
 | CIDR list (allow-cidrs, deny-cidrs)                | UNION of default + per-Ingress, deduped |
 | Header map (request-headers, response-headers)     | Per-key override; per-Ingress wins for same key, else default |
 | Bool (redirect-https, backend-tls)                 | Not supported in defaults yet (parser can't distinguish "absent" from "false") |

@@ -436,3 +436,35 @@ func TestMerge_BackendTLSNotTakenFromDefaults(t *testing.T) {
 		t.Error("the Ingress's own BackendTLS got lost")
 	}
 }
+
+func TestParse_BackendTLSServerName(t *testing.T) {
+	if s := Parse(ing(nil)); s.BackendTLSVerify || s.BackendTLSServerName != "" {
+		t.Fatalf("absent annotation: got %+v", s)
+	}
+	for _, valid := range []string{"app.example.com", "svc.default.svc.cluster.local", "  api-1.example.internal  "} {
+		s := Parse(ing(map[string]string{KeyBackendTLSServerName: valid}))
+		if !s.BackendTLSVerify || s.BackendTLSServerName != strings.TrimSpace(valid) {
+			t.Errorf("valid %q: got verify=%v name=%q", valid, s.BackendTLSVerify, s.BackendTLSServerName)
+		}
+	}
+	for _, bad := range []string{"", "   ", "10.0.0.1", "https://app.example.com", "app.example.com:8443", "bad name", "-bad.example.com", "bad..example.com"} {
+		s := Parse(ing(map[string]string{KeyBackendTLSServerName: bad}))
+		if !s.BackendTLSVerify || s.BackendTLSServerName != "" {
+			t.Errorf("invalid %q: want verify=true name=\"\" (fail-closed), got verify=%v name=%q", bad, s.BackendTLSVerify, s.BackendTLSServerName)
+		}
+	}
+}
+
+func TestMerge_BackendTLSServerName(t *testing.T) {
+	got := Merge(Spec{BackendTLSVerify: true, BackendTLSServerName: "default.example.com"}, Spec{})
+	if !got.BackendTLSVerify || got.BackendTLSServerName != "default.example.com" {
+		t.Fatalf("default fall-through failed: %+v", got)
+	}
+	got = Merge(
+		Spec{BackendTLSVerify: true, BackendTLSServerName: "default.example.com"},
+		Spec{BackendTLSVerify: true, BackendTLSServerName: "override.example.com"},
+	)
+	if !got.BackendTLSVerify || got.BackendTLSServerName != "override.example.com" {
+		t.Fatalf("override failed: %+v", got)
+	}
+}
